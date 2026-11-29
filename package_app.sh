@@ -49,6 +49,16 @@ cat > "$1" << PLIST
     <string>27.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>BitXplore 需要访问「桌面」文件夹以浏览和管理其中的文件。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>BitXplore 需要访问「文稿」文件夹以浏览和管理其中的文件。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>BitXplore 需要访问「下载」文件夹以浏览和管理其中的文件。</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>BitXplore 需要访问外接磁盘与可移除宗卷以浏览和管理其中的文件。</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>BitXplore 需要访问网络宗卷以浏览和管理其中的文件。</string>
 </dict>
 </plist>
 PLIST
@@ -100,6 +110,8 @@ pack() {
         cp -R "$BIN_DIR/BitXplore_BitXplore.bundle" "$APP/Contents/Resources/"
     fi
     write_plist "$APP/Contents/Info.plist"
+    # 完整 ad-hoc 签名：绑定 Info.plist 与资源，避免 TCC 因签名校验失败而每次启动都重弹权限
+    codesign --force --sign - "$APP"
 
     if [ -n "$SUFFIX" ]; then
         local DMG="$OUT/BitXplore_${VERSION}-${SUFFIX}.dmg"

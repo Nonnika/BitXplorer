@@ -5,11 +5,23 @@
      发布版的 Info.plist 由 package_app.sh 生成，那里有同样的两个键。 -->
 <plist version="1.0">
 <dict>
+    <key>CFBundleIdentifier</key>
+    <string>top.struct.bitxplore</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>zh-Hans</string>
     <key>CFBundleLocalizations</key>
     <array>
         <string>zh-Hans</string>
     </array>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>BitXplore 需要访问「桌面」文件夹以浏览和管理其中的文件。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>BitXplore 需要访问「文稿」文件夹以浏览和管理其中的文件。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>BitXplore 需要访问「下载」文件夹以浏览和管理其中的文件。</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>BitXplore 需要访问外接磁盘与可移除宗卷以浏览和管理其中的文件。</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>BitXplore 需要访问网络宗卷以浏览和管理其中的文件。</string>
 </dict>
 </plist>

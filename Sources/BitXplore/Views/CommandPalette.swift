@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 命令面板（⌘⌥P / Vim `:`）：粘贴/输入路径回车前往；`/名称[/范围][/类型]` 在当前目录下搜索（语法见 FileSearch）；
+/// 命令面板（⌘⌥P / Vim `:`）：`>> <路径>` 回车前往；`/名称[/范围][/类型]` 在当前目录下搜索（语法见 FileSearch）；
 /// `%s/路径/目标/替换` 批量替换文件名中的文字即改名（语法见 TextReplace），先预览，回车执行
 struct CommandPalette: View {
     @Binding var isPresented: Bool
@@ -11,7 +11,7 @@ struct CommandPalette: View {
     let onOpen: (URL) -> Void
 
     @State private var text = ""
-    @FocusState private var focused: Bool
+    @State private var focused = true
     @State private var matches: [URL] = []
     @State private var highlighted = 0
     @State private var searching = false
@@ -23,27 +23,35 @@ struct CommandPalette: View {
     private nonisolated static let maxMatches = 50
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var resolved: URL? { FileSystemService.resolve(text, relativeTo: currentURL) }
-    /// `/` 开头为文件搜索，返回解析结果；否则 nil。
-    /// 含第二个 `/` 且确有其路径时按路径前往（粘贴的绝对路径照常可用），`/Users` 这种单段仍是搜索
-    private var query: Result<FileSearch, FileSearch.ParseError>? { Self.searchQuery(text, base: currentURL) }
-    nonisolated static func searchQuery(_ text: String, base: URL) -> Result<FileSearch, FileSearch.ParseError>? {
+    /// `>> <路径>` 提取目标路径（不含前缀 `>>` 与两侧空白）
+    nonisolated static func goPath(from text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(">>") else { return nil }
+        return trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
+    }
+    private var targetPath: String? { Self.goPath(from: text) }
+    private var resolved: URL? {
+        guard let path = targetPath, !path.isEmpty else { return nil }
+        return FileSystemService.resolve(path, relativeTo: currentURL)
+    }
+    /// `/` 开头为文件搜索，返回解析结果；否则 nil
+    private var query: Result<FileSearch, FileSearch.ParseError>? { Self.searchQuery(text) }
+    nonisolated static func searchQuery(_ text: String) -> Result<FileSearch, FileSearch.ParseError>? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("/") else { return nil }
-        let rest = trimmed.dropFirst()
-        if rest.contains("/"), FileSystemService.resolve(trimmed, relativeTo: base) != nil { return nil }
-        return FileSearch.parse(rest)
+        return FileSearch.parse(trimmed.dropFirst())
     }
 
     /// `$(…)` 内嵌命令的结果：文件搜索取全部匹配，路径取其本身
     nonisolated static func files(for command: String, base: URL) throws(TextReplace.ParseError) -> [URL] {
-        switch searchQuery(command, base: base) {
+        switch searchQuery(command) {
         case .success(let search)?:
             return search.find(in: base, limit: .max)
         case .failure(let error)?:
             throw .invalid(error.message)
         case nil:
-            guard let url = FileSystemService.resolve(command, relativeTo: base) else { throw .invalid("找不到「\(command)」") }
+            let path = goPath(from: command) ?? command
+            guard let url = FileSystemService.resolve(path, relativeTo: base) else { throw .invalid("找不到「\(command)」") }
             return [url]
         }
     }
@@ -65,18 +73,22 @@ struct CommandPalette: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: replace != nil ? "arrow.left.arrow.right" : query == nil ? "command" : "magnifyingglass")
+                Image(systemName: replace != nil ? "arrow.left.arrow.right" : query != nil ? "magnifyingglass" : targetPath != nil ? "arrow.right.circle" : "command")
                     .foregroundStyle(.secondary)
                 HighlightedField(
-                    text: $text, prompt: "轻触输入", font: .title3, focus: $focused,
-                    tokens: { [currentURL] in CommandSyntax.tokens($0) { FileSystemService.resolve($0, relativeTo: currentURL) != nil } },
-                    onSubmit: submit)
-                    .onKeyPress(keys: [.upArrow, .downArrow]) { press in
-                        guard search != nil, !matches.isEmpty else { return .ignored }
-                        let delta = press.key == .downArrow ? 1 : -1
+                    text: $text,
+                    prompt: "轻触输入",
+                    font: .preferredFont(forTextStyle: .title3),
+                    isFocused: $focused,
+                    tokens: { CommandSyntax.tokens($0) },
+                    onSubmit: submit,
+                    onArrow: { delta in
+                        guard search != nil, !matches.isEmpty else { return false }
                         highlighted = min(max(highlighted + delta, 0), matches.count - 1)
-                        return .handled
-                    }
+                        return true
+                    },
+                    onCancel: { isPresented = false }
+                )
             }
             .padding(14)
 
@@ -238,27 +250,43 @@ struct CommandPalette: View {
                 Text(searching ? "正在搜索…" : "没有找到匹配的项目")
                     .foregroundStyle(.secondary)
             }
-        } else if let url = resolved {
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("前往「\(url.path == "/" ? "Macintosh HD" : url.lastPathComponent)」")
-                    Text(url.path)
+        } else if let path = targetPath {
+            if path.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: ">> <路径>")
+                    Text(verbatim: "支持绝对路径、~、相对路径、引号、file://、终端转义")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
                 }
-            } icon: {
-                Image(systemName: "arrow.right.circle.fill")
-                    .foregroundStyle(.tint)
+                .foregroundStyle(.secondary)
+            } else if let url = resolved {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("前往「\(url.path == "/" ? "Macintosh HD" : url.lastPathComponent)」")
+                        Text(url.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                } icon: {
+                    Image(systemName: "arrow.right.circle.fill")
+                        .foregroundStyle(.tint)
+                }
+            } else {
+                Label("找不到「\(path)」", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.secondary)
             }
         } else {
-            Text("没有匹配的路径或指令")
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("没有匹配的指令")
+                Text(verbatim: ">> <路径>    /<名称>[/g | d:N][/f | d]    %s/<路径>/<目标>/<替换>")
+                    .font(.caption)
+            }
+            .foregroundStyle(.secondary)
         }
     }
 
-    /// 输入变化即取消上一轮；停顿 150ms 后在后台遍历
+    /// 输入变化即取消上一轮；停顿 80ms 后流式接收结果
     private func runSearch() async {
         highlighted = 0
         guard let search else {
@@ -267,15 +295,15 @@ struct CommandPalette: View {
         }
         searching = true
         defer { searching = false }
-        try? await Task.sleep(for: .milliseconds(150))
+        try? await Task.sleep(for: .milliseconds(80))
         guard !Task.isCancelled else { return }
-        let base = currentURL
-        let worker = Task.detached(priority: .userInitiated) {
-            search.find(in: base, limit: Self.maxMatches)
+        matches = []
+        for await batch in search.stream(in: currentURL, limit: Self.maxMatches) {
+            guard !Task.isCancelled else { return }
+            let room = Self.maxMatches - matches.count
+            guard room > 0 else { break }
+            matches.append(contentsOf: batch.prefix(room))
         }
-        let found = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
-        guard !Task.isCancelled else { return }
-        matches = found
     }
 
     /// 预览：输入停顿 250ms 后在后台找出要改的文件，不写入

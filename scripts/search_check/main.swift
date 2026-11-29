@@ -42,4 +42,27 @@ check(names(parse("*/d")!.find(in: root, limit: 99)) == ["sub", "deep", "App.app
 check(names(parse("*/f")!.find(in: root, limit: 99)) == ["top.md", "mid.md", "low.md"], "只要文件")
 check(all.find(in: root, limit: 2).count == 2, "数量上限")
 check(names(parse("$REGX(\\.md$)/f")!.find(in: root, limit: 99)) == ["top.md", "mid.md", "low.md"], "正则遍历")
+
+// BFS 浅层优先
+check(names(parse("*.md")!.find(in: root, limit: 1)) == ["top.md"], "BFS 浅层优先返回 top.md")
+
+// 非 ASCII（中文）文件名匹配
+let i18nRoot = URL(fileURLWithPath: CommandLine.arguments[2])
+check(names(parse("测试")!.find(in: i18nRoot, limit: 99)) == ["测试文档.md"], "中文子串匹配")
+check(names(parse("测试*.md")!.find(in: i18nRoot, limit: 99)) == ["测试文档.md"], "中文通配匹配")
+check(names(parse("*.md")!.find(in: i18nRoot, limit: 99)) == ["README.md", "测试文档.md"], "ASCII 通配匹配中文文件名")
+
+// 流式输出与 find 一致
+let streamQuery = parse("*.md")!
+let expectedStream = Set(streamQuery.find(in: root, limit: 99).map(\.standardizedFileURL.path))
+var streamed: [URL] = []
+let sem = DispatchSemaphore(value: 0)
+Task {
+    for await batch in streamQuery.stream(in: root, limit: 99) {
+        streamed.append(contentsOf: batch)
+    }
+    sem.signal()
+}
+sem.wait()
+check(Set(streamed.map(\.standardizedFileURL.path)) == expectedStream, "stream 与 find 结果一致")
 print("search_check OK")

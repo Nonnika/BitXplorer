@@ -3,7 +3,11 @@ import Foundation
 /// 单个文件面板的状态（双栏模式下每栏一份）— 含「上一级/下一级」目录层级导航
 struct Pane {
     var currentURL = URL(fileURLWithPath: NSHomeDirectory())
-    var files: [FileItem] = []
+    private(set) var files: [FileItem] = []
+    /// `files` 实际所属的目录。换目录时 currentURL 立即变，files 要等后台加载完才换
+    private(set) var filesURL: URL?
+    /// 每次换目录或可见行数缩小时换新值，触发 FileListView 重建 Table
+    private(set) var tableGeneration = UUID()
     var selectedURLs: Set<URL> = []
     var searchText = ""
     var isEditingPath = false
@@ -52,5 +56,21 @@ struct Pane {
     mutating func navigate(to url: URL) {
         downStack.removeAll()
         currentURL = url
+    }
+
+    var displayedFiles: [FileItem] { displayed(files) }
+
+    private func displayed(_ items: [FileItem]) -> [FileItem] {
+        guard !searchText.isEmpty else { return items }
+        return items.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+    }
+
+    /// 更新目录列表；换目录或可见条目减少时换新 tableGeneration，迫使 Table 重建
+    /// （规避 SwiftUI Table 在数据缩小时的 ForEach.IDGenerator 越界崩溃）
+    mutating func setFiles(_ items: [FileItem], for url: URL) {
+        let shouldRebuild = url != filesURL || displayed(items).count < displayedFiles.count
+        files = items
+        filesURL = url
+        if shouldRebuild { tableGeneration = UUID() }
     }
 }

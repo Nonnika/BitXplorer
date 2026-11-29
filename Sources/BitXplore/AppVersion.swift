@@ -5,5 +5,5 @@ enum AppVersion {
     /// 对外展示版本 (SemVer)，对应 CFBundleShortVersionString
     static let marketing = "1.4.0"
     /// 内部构建号，对应 CFBundleVersion
-    static let build = "7"
+    static let build = "8"
 }

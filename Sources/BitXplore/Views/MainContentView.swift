@@ -207,10 +207,7 @@ struct PaneView: View {
     @State private var watcherDebounce: DispatchWorkItem?
 
     /// 搜索过滤后的文件列表
-    var displayedFiles: [FileItem] {
-        guard !pane.searchText.isEmpty else { return pane.files }
-        return pane.files.filter { $0.name.localizedCaseInsensitiveContains(pane.searchText) }
-    }
+    var displayedFiles: [FileItem] { pane.displayedFiles }
 
     /// 状态栏统计
     var selectedStats: (count: Int, size: Int64) {
@@ -228,6 +225,7 @@ struct PaneView: View {
                 FileListView(
                     files: displayedFiles,
                     searchText: pane.searchText,
+                    tableGeneration: pane.tableGeneration,
                     selectedURLs: $pane.selectedURLs,
                     clipboardURLs: $clipboardURLs,
                     clipboardIsCut: $clipboardIsCut,
@@ -272,8 +270,8 @@ struct PaneView: View {
             let cameFrom = old.deletingLastPathComponent().standardizedFileURL == new.standardizedFileURL ? old : nil
             loadFiles(clearSelection: true, select: pane.pendingSelection ?? cameFrom)
             pane.pendingSelection = nil
-            onTableRebuilt()
         }
+        .onChange(of: pane.tableGeneration) { onTableRebuilt() }
         .onChange(of: pane.searchText) { onTableRebuilt() }
         .onChange(of: showHiddenFiles) { loadFiles(clearSelection: false) }
         .onChange(of: refreshTick) { loadFiles(clearSelection: false) }
@@ -319,6 +317,9 @@ struct PaneView: View {
             pane.selectedURLs = []
             pane.searchText = ""
         }
+        if url != pane.filesURL {
+            stopWatcher()
+        }
         isLoading = true
         Task {
             let items = (try? await Task.detached(priority: .userInitiated) {
@@ -327,7 +328,7 @@ struct PaneView: View {
             guard token == loadToken else { return }
             // 诊断：排查 Table 崩溃时，终端里能看到崩溃前最后的列表变化
             print("[BitXplore] load \(url.path): \(pane.files.count) → \(items.count)")
-            pane.files = items
+            pane.setFiles(items, for: url)
             if let select, let match = items.first(where: { $0.url.standardizedFileURL == select.standardizedFileURL }) {
                 pane.selectedURLs = [match.url]
             } else if !clearSelection {
@@ -350,7 +351,8 @@ struct PaneView: View {
 
     /// 监视当前目录变化，外部文件新增/删除时自动刷新列表
     private func startWatcher() {
-        let path = pane.currentURL.path
+        let watchedURL = pane.currentURL
+        let path = watchedURL.path
         guard watcherPath != path else { return }
         stopWatcher()
         watcherPath = path
@@ -368,19 +370,18 @@ struct PaneView: View {
             // 靠 url 匹配 + 内容 diff 兜底；如需严格一致改用串行 single-flight
             watcherDebounce?.cancel()
             let work = DispatchWorkItem { [self] in
-                let url = pane.currentURL
                 let showHidden = showHiddenFiles
                 let service = fsService
                 Task.detached(priority: .utility) {
-                    let updated = (try? service.listDirectory(at: url, showHidden: showHidden)) ?? []
+                    let updated = (try? service.listDirectory(at: watchedURL, showHidden: showHidden)) ?? []
                     await MainActor.run {
-                        guard url == pane.currentURL, updated != pane.files else { return }
+                        guard watchedURL == pane.currentURL,
+                              watchedURL == pane.filesURL,
+                              updated != pane.files else { return }
                         let existing = Set(updated.map(\.url))
-                        withAnimation(.easeInOut(duration: 0.1)) {
-                            print("[BitXplore] watch \(url.path): \(pane.files.count) → \(updated.count)")
-                            pane.files = updated
-                            pane.selectedURLs = pane.selectedURLs.intersection(existing)
-                        }
+                        print("[BitXplore] watch \(watchedURL.path): \(pane.files.count) → \(updated.count)")
+                        pane.setFiles(updated, for: watchedURL)
+                        pane.selectedURLs = pane.selectedURLs.intersection(existing)
                     }
                 }
             }

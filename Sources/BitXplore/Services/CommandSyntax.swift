@@ -1,7 +1,7 @@
 import Foundation
 
 /// 命令面板的语法高亮：把输入切成带类别的片段（按字符偏移）。
-/// 规则跟随 FileSearch（`/名称/范围/类型`）与 TextReplace（`%s/路径/目标/替换`）的解析，只管着色；改语法时两边一起改
+/// 规则跟随路径前往（`>> 路径`）、FileSearch（`/名称/范围/类型`）与 TextReplace（`%s/路径/目标/替换`）的解析，只管着色；改语法时两边一起改
 enum CommandSyntax {
     enum Kind: Hashable, Sendable { case keyword, separator, variable, escape, wildcard, argument, error }
     struct Token: Hashable, Sendable {
@@ -9,18 +9,15 @@ enum CommandSyntax {
         let kind: Kind
     }
 
-    /// `isPath`：以 `/` 开头、含第二个 `/` 的输入是否为已存在的路径（面板此时按路径前往，不着色）
-    static func tokens(_ text: String, isPath: (String) -> Bool = { _ in false }) -> [Token] {
-        withoutActuallyEscaping(isPath) { isPath in
-            var highlighter = Highlighter(chars: Array(text), isPath: isPath)
-            highlighter.command(0, highlighter.chars.count)
-            return highlighter.tokens
-        }
+    static func tokens(_ text: String) -> [Token] {
+        var highlighter = Highlighter(chars: Array(text))
+        highlighter.command(0, highlighter.chars.count)
+        return highlighter.tokens
     }
 
     /// 「神奇重命名」的查找 / 替换框：只有一段文字，`/` 是普通字符，变量与转义同 `%s`；`*` 只在查找框里是通配
     static func fieldTokens(_ text: String, isTarget: Bool) -> [Token] {
-        var highlighter = Highlighter(chars: Array(text), isPath: { _ in false })
+        var highlighter = Highlighter(chars: Array(text))
         highlighter.replace(0, highlighter.chars.count, splitsOnSlash: false, wildcardField: isTarget ? 0 : -1)
         return highlighter.tokens
     }
@@ -29,14 +26,13 @@ enum CommandSyntax {
 private struct Highlighter {
     typealias Kind = CommandSyntax.Kind
     let chars: [Character]
-    let isPath: (String) -> Bool
     var tokens: [CommandSyntax.Token] = []
 
     mutating func add(_ start: Int, _ end: Int, _ kind: Kind) {
         if start < end { tokens.append(.init(range: start..<end, kind: kind)) }
     }
 
-    /// 一条面板命令：`%s/` 替换、`/` 搜索，其余为路径（只标 `\x` 转义，路径解析会去掉反斜杠）
+    /// 一条面板命令：`%s/` 替换、`>>` 前往路径、`/` 搜索，其余按路径只标 `\x` 转义
     mutating func command(_ start: Int, _ end: Int) {
         var i = start
         while i < end, chars[i].isWhitespace { i += 1 }
@@ -44,16 +40,24 @@ private struct Highlighter {
         if text.hasPrefix("%s/") {
             add(i, i + 2, .keyword)
             replace(i + 2, end)
-        } else if text.hasPrefix("/"), !(text.dropFirst().contains("/") && isPath(text)) {
+        } else if text.hasPrefix(">>") {
+            add(i, i + 2, .keyword)
+            pathEscapes(i + 2, end)
+        } else if text.hasPrefix("/") {
             search(i, end)
         } else {
-            while i < end {
-                if chars[i] == "\\", i + 1 < end {
-                    add(i, i + 2, .escape)
-                    i += 1
-                }
+            pathEscapes(i, end)
+        }
+    }
+
+    private mutating func pathEscapes(_ start: Int, _ end: Int) {
+        var i = start
+        while i < end {
+            if chars[i] == "\\", i + 1 < end {
+                add(i, i + 2, .escape)
                 i += 1
             }
+            i += 1
         }
     }
 

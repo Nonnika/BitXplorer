@@ -7,6 +7,8 @@ import Quartz
 struct FileListView: View {
     let files: [FileItem]
     let searchText: String
+    /// 换目录或可见条目减少时递增/换新，作为 Table 身份触发重建（见 .id 处）
+    let tableGeneration: UUID
     @Binding var selectedURLs: Set<URL>
     @Binding var clipboardURLs: [URL]
     @Binding var clipboardIsCut: Bool
@@ -126,9 +128,10 @@ struct FileListView: View {
             fileRows
         }
         .tableStyle(.inset)
-        // 换目录/改搜索时重建整个 Table，而不是在旧表上 diff：SwiftUI 的 Table 在“已滚到下方 + 数据骤减”时
-        // 会拿旧的可见起始行去取新数据（ForEach.IDGenerator Index out of range 崩溃）。顺带让新目录从顶部开始
-        .id(TableIdentity(url: currentURL, search: searchText))
+        // 换目录、切换隐藏文件、删除/监听缩减、改搜索（或搜索下列表缩减）时重建整个 Table，而不是在旧表上 diff：
+        // SwiftUI 的 Table 在“已滚到下方 + 数据骤减”时会拿旧的可见起始行去取新数据（ForEach.IDGenerator Index out of range 崩溃）。
+        // 顺带让新目录从顶部开始；tableGeneration 仅在加载/监听结果就绪且需重建时变更，避免用新目录身份配旧数据
+        .id(TableIdentity(generation: tableGeneration, search: searchText))
         .contextMenu(forSelectionType: URL.self) { urls in
             if urls.isEmpty {
                 backgroundMenu
@@ -386,7 +389,7 @@ struct FileListView: View {
         .disabled(inZip)
         Button("重命名") { startRename(target: single) }
             .disabled(single == nil || inZip)
-        Button("神奇重命名…") { magicRenameURLs = ordered.filter { !isDirectory($0) } }
+        Button("神奇重命名") { magicRenameURLs = ordered.filter { !isDirectory($0) } }
             .disabled(inZip || ordered.allSatisfy(isDirectory))
         Divider()
 
@@ -404,6 +407,7 @@ struct FileListView: View {
         }
         Divider()
 
+        shareMenu(for: ordered)
         Button(ordered.count > 1 ? "复制 \(ordered.count) 个路径" : "复制路径") {
             fsService.copyToPasteboard(ordered.map(\.path).joined(separator: "\n"))
         }
@@ -435,6 +439,27 @@ struct FileListView: View {
                 if index == 0 && apps.count > 1 { Divider() }
             }
         }
+    }
+
+    /// 共享：悬停展开子菜单，列出支持当前选中项的系统共享服务
+    private func shareMenu(for urls: [URL]) -> some View {
+        let services = inZip ? [] : fsService.sharingServices(for: urls)
+        return Menu("共享") {
+            ForEach(Array(services.enumerated()), id: \.offset) { _, service in
+                Button {
+                    fsService.perform(service, with: urls)
+                } label: {
+                    Label { Text(service.menuItemTitle) } icon: { serviceIcon(service) }
+                }
+            }
+        }
+        .disabled(services.isEmpty)
+    }
+
+    private func serviceIcon(_ service: NSSharingService) -> Image {
+        let icon = (service.image.copy() as? NSImage) ?? service.image
+        icon.size = NSSize(width: 16, height: 16)
+        return Image(nsImage: icon)
     }
 
     /// 在终端中打开：自选终端排第一，其后是本机已安装的常见终端；可另选任意 App
@@ -706,8 +731,8 @@ final class QuickLook: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegat
     }
 }
 
-/// Table 的身份：目录或搜索词变化即视为新表
+/// Table 的身份：列表代次或搜索词变化即视为新表
 private struct TableIdentity: Hashable {
-    let url: URL
+    let generation: UUID
     let search: String
 }

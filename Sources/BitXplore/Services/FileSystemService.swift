@@ -127,6 +127,20 @@ final class FileSystemService: Sendable {
         }
     }
 
+    /// 支持当前文件的系统共享服务（用于右键「共享」悬停子菜单）。
+    /// macOS 13 起的 standardShareMenuItem 只弹出 popover、不提供悬停子菜单，这里沿用 sharingServices(forItems:)
+    @MainActor
+    func sharingServices(for urls: [URL]) -> [NSSharingService] {
+        NSSharingService.sharingServices(forItems: urls)
+    }
+
+    @MainActor
+    func perform(_ service: NSSharingService, with urls: [URL]) {
+        let files = urls.compactMap { try? materialize($0) }
+        guard !files.isEmpty else { NSSound.beep(); return }
+        service.perform(withItems: files)
+    }
+
     /// 复制文本到剪贴板（多个路径/名称按行拼接）
     func copyToPasteboard(_ string: String) {
         let pasteboard = NSPasteboard.general

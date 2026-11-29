@@ -87,14 +87,16 @@ check(ui.rename([file("photo.jpeg")], write: true).map(\.newName) == ["photo-jpe
 check(ui.rename([file("1.png.d")], write: false).isEmpty, "右键版也跳过文件夹")
 
 // 语法高亮：把每个片段写成「文字:类别首字母」便于比对
-func hl(_ s: String, isPath: (String) -> Bool = { _ in false }) -> [String] {
+func hl(_ s: String) -> [String] {
     let c = Array(s)
-    return CommandSyntax.tokens(s, isPath: isPath).map { t in
+    return CommandSyntax.tokens(s).map { t in
         String(c[t.range]) + ":" + String(String(describing: t.kind).prefix(3))
     }
 }
 check(hl("/a*\\*b/d:2/x") == ["/:sep", "*:wil", "\\*:esc", "/:sep", "d:2:key", "/:sep", "x:err"], "搜索：通配、转义、选项与错误")
-check(hl("/Users/me", isPath: { _ in true }) == [] && hl("~/x") == [], "路径不着色")
+check(hl(">> /Users/me") == [">>:key"] && hl(">> ~/My\\ File") == [">>:key", "\\ :esc"] && hl("~/x") == [], "路径前往")
+check(hl("/Users/me") == ["/:sep", "/:sep", "me:err"], "以 / 开头不再按路径判别")
+check(hl("%s/$(>> /a\\ b)/x/y") == ["%s:key", "/:sep", "$(:var", ">>:key", "\\ :esc", "):var", "/:sep", "/:sep"], "替换：内嵌 >> 路径")
 check(hl("%s/$(/*.md/f)/a\\/b/$FILENAME") == ["%s:key", "/:sep", "$(:var", "/:sep", "*:wil", "/:sep", "f:key", "):var", "/:sep", "\\/:esc", "/:sep", "$FILENAME:var"], "替换：内嵌命令按搜索着色")
 check(hl("%s/a/b/$DATETIME(yy-m)") == ["%s:key", "/:sep", "/:sep", "/:sep", "$DATETIME:var", "(:var", "y:key", "y:key", "-:arg", "m:key", "):var"], "日期格式")
 check(hl("%s/a/b/$SUFFIX").last == "$SUFFIX:var", "$SUFFIX 着色")

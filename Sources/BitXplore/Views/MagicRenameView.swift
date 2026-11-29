@@ -10,8 +10,8 @@ struct MagicRenameView: View {
     @State private var target = ""
     @State private var replacement = ""
     @State private var now = Date.now
-    @FocusState private var targetFocused: Bool
-    @FocusState private var replacementFocused: Bool
+    private enum FocusField { case target, replacement }
+    @State private var focusedField: FocusField? = .target
 
     private var parsed: Result<TextReplace, TextReplace.ParseError> {
         TextReplace.parse(target: target, replacement: replacement)
@@ -30,12 +30,14 @@ struct MagicRenameView: View {
                 GridRow {
                     Text("查找")
                         .gridColumnAlignment(.trailing)
-                    field($target, prompt: "如 IMG_*、$REGX(\\d+) 或 $FILENAME", isTarget: true, focus: $targetFocused) { replacementFocused = true }
+                    field($target, prompt: "如 IMG_*、$REGX(\\d+) 或 $FILENAME", isTarget: true, which: .target) {
+                        focusedField = .replacement
+                    }
                 }
                 GridRow {
                     Text("替换为")
-                    field($replacement, prompt: "如 $DATETIME(yymmdd)-$FILENAME，$SUFFIX 为扩展名", isTarget: false, focus: $replacementFocused) {
-                        targetFocused = true
+                    field($replacement, prompt: "如 $DATETIME(yymmdd)-$FILENAME，$SUFFIX 为扩展名", isTarget: false, which: .replacement) {
+                        focusedField = .target
                     }
                 }
             }
@@ -87,18 +89,31 @@ struct MagicRenameView: View {
         }
         .padding(20)
         .frame(width: 540)
-        .onAppear { targetFocused = true }
     }
 
     /// 带高亮的输入框，套一层圆角描边看起来像普通文本框；回车执行改名，Tab 切到另一个框
-    private func field(_ text: Binding<String>, prompt: String, isTarget: Bool, focus: FocusState<Bool>.Binding,
+    private func field(_ text: Binding<String>, prompt: String, isTarget: Bool, which: FocusField,
                        onTab: @escaping () -> Void) -> some View {
-        HighlightedField(text: text, prompt: prompt, focus: focus, tokens: { CommandSyntax.fieldTokens($0, isTarget: isTarget) },
-                         onSubmit: apply, onTab: onTab)
-            .padding(.vertical, 3)
-            .padding(.horizontal, 2)
-            .background(.background, in: .rect(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(focus.wrappedValue ? Color.accentColor : Color.secondary.opacity(0.35)))
+        let focusBinding = Binding(
+            get: { focusedField == which },
+            set: { isFocused in
+                if isFocused { focusedField = which }
+                else if focusedField == which { focusedField = nil }
+            }
+        )
+        return HighlightedField(
+            text: text,
+            prompt: prompt,
+            isFocused: focusBinding,
+            tokens: { CommandSyntax.fieldTokens($0, isTarget: isTarget) },
+            onSubmit: apply,
+            onTab: onTab,
+            onCancel: { dismiss() }
+        )
+        .padding(.vertical, 3)
+        .padding(.horizontal, 2)
+        .background(.background, in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(focusedField == which ? Color.accentColor : Color.secondary.opacity(0.35)))
     }
 
     private func apply() {

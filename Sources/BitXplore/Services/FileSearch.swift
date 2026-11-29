@@ -1,4 +1,8 @@
+import CoreServices
+import Darwin
 import Foundation
+import os
+import UniformTypeIdentifiers
 
 /// 命令面板的文件搜索：`/名称[/范围][/类型]`
 /// - 名称：不含 `*` 时为「包含」；含 `*` 时整个文件名按通配匹配，`\*` 表示字面的星号。均不区分大小写
@@ -115,20 +119,657 @@ struct FileSearch: Hashable, Sendable {
     }
 
     /// 在 `base` 下找前 `limit` 个匹配项，跳过隐藏文件与包内容（.app 等）
-    // ponytail: 深度优先逐个遍历，个人目录这种大树上首屏较慢且偏向深层；需要时换 NSMetadataQuery（Spotlight 索引）
+    /// - 常规搜索（无深度限制且非正则）优先走 Spotlight `MDQuery`
+    /// - 未被 Spotlight 索引、带 `d:N` 深度限制或使用 `$REGX` 时，走 `getattrlistbulk(2)` 并行按层 BFS
     func find(in base: URL, limit: Int) -> [URL] {
-        guard let enumerator = FileManager.default.enumerator(
-            at: base, includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return [] }
-        let compiled = regex.flatMap { try? Self.compile($0) }
-        var found: [URL] = []
-        while let url = enumerator.nextObject() as? URL, found.count < limit, !Task.isCancelled {
-            let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            if isFolder, let maxDepth, enumerator.level >= maxDepth { enumerator.skipDescendants() }
-            guard kind == .any || (kind == .folder) == isFolder else { continue }
-            if matches(name: url.lastPathComponent, compiled: compiled) { found.append(url) }
+        guard limit > 0 else { return [] }
+        let cancel = CancelState()
+        let collected = OSAllocatedUnfairLock(initialState: [URL]())
+        runSearch(in: base, limit: limit, cancel: cancel) { batch in
+            collected.withLock { $0.append(contentsOf: batch) }
         }
-        return found
+        return collected.withLock { $0 }
+    }
+
+    /// 流式搜索：边找到边按批返回，用于命令面板实时首屏出结果
+    func stream(in base: URL, limit: Int) -> AsyncStream<[URL]> {
+        AsyncStream { continuation in
+            let cancel = CancelState()
+            let worker = Task.detached(priority: .userInitiated) {
+                defer { continuation.finish() }
+                guard limit > 0 else { return }
+                runSearch(in: base, limit: limit, cancel: cancel) { batch in
+                    if !batch.isEmpty {
+                        continuation.yield(batch)
+                    }
+                }
+            }
+            continuation.onTermination = { _ in
+                cancel.cancel()
+                worker.cancel()
+            }
+        }
+    }
+}
+
+// MARK: - Search Engine
+
+private extension FileSearch {
+    struct UncheckedQuery: @unchecked Sendable {
+        let query: MDQuery
+    }
+
+    final class CancelState: @unchecked Sendable {
+        private struct State {
+            var cancelled = false
+            var activeQuery: UncheckedQuery?
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        var isCancelled: Bool {
+            state.withLock { $0.cancelled } || Task.isCancelled
+        }
+
+        func setActiveQuery(_ query: MDQuery?) {
+            let wrapped = query.map { UncheckedQuery(query: $0) }
+            let alreadyCancelled = state.withLock { s -> Bool in
+                s.activeQuery = wrapped
+                return s.cancelled
+            }
+            if alreadyCancelled, let query {
+                MDQueryStop(query)
+            }
+        }
+
+        func cancel() {
+            let query = state.withLock { s -> UncheckedQuery? in
+                s.cancelled = true
+                let q = s.activeQuery
+                s.activeQuery = nil
+                return q
+            }
+            if let query {
+                MDQueryStop(query.query)
+            }
+        }
+    }
+
+    /// 单次搜索复用的匹配器：纯 ASCII 模式直接在 UTF-8 字节上做零分配不区分大小写匹配
+    struct Matcher: Sendable {
+        let search: FileSearch
+        let compiledRegex: NSRegularExpression?
+        let asciiParts: [[UInt8]]?
+
+        init(search: FileSearch) {
+            self.search = search
+            if let regex = search.regex {
+                self.compiledRegex = try? FileSearch.compile(regex)
+                self.asciiParts = nil
+            } else if search.parts.allSatisfy({ $0.utf8.allSatisfy { $0 < 0x80 } }) {
+                self.compiledRegex = nil
+                self.asciiParts = search.parts.map { part in
+                    part.utf8.map { ($0 >= 65 && $0 <= 90) ? $0 &+ 32 : $0 }
+                }
+            } else {
+                self.compiledRegex = nil
+                self.asciiParts = nil
+            }
+        }
+
+        func matches(name: String) -> Bool {
+            if let asciiParts {
+                var mutable = name
+                return mutable.withUTF8 { buf in
+                    Self.matchesASCII(buf, parts: asciiParts)
+                }
+            }
+            return search.matches(name: name, compiled: compiledRegex)
+        }
+
+        func matchesUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+            if let asciiParts {
+                return Self.matchesASCII(bytes, parts: asciiParts)
+            }
+            let name = String(decoding: bytes, as: UTF8.self)
+            return search.matches(name: name, compiled: compiledRegex)
+        }
+
+        @inline(__always)
+        private static func asciiLower(_ b: UInt8) -> UInt8 {
+            (b >= 65 && b <= 90) ? (b &+ 32) : b
+        }
+
+        @inline(__always)
+        private static func equalsASCII(_ bytes: UnsafeBufferPointer<UInt8>, at offset: Int, pattern: [UInt8]) -> Bool {
+            for i in 0..<pattern.count {
+                if asciiLower(bytes[offset &+ i]) != pattern[i] { return false }
+            }
+            return true
+        }
+
+        private static func findASCII(_ bytes: UnsafeBufferPointer<UInt8>, in range: Range<Int>, pattern: [UInt8]) -> Int? {
+            let plen = pattern.count
+            if plen == 0 { return range.lowerBound }
+            let limit = range.upperBound - plen
+            guard limit >= range.lowerBound else { return nil }
+            let first = pattern[0]
+            var i = range.lowerBound
+            while i <= limit {
+                if asciiLower(bytes[i]) == first {
+                    var j = 1
+                    while j < plen && asciiLower(bytes[i &+ j]) == pattern[j] {
+                        j &+= 1
+                    }
+                    if j == plen { return i }
+                }
+                i &+= 1
+            }
+            return nil
+        }
+
+        private static func matchesASCII(_ bytes: UnsafeBufferPointer<UInt8>, parts: [[UInt8]]) -> Bool {
+            if parts.count == 1 {
+                let needle = parts[0]
+                return needle.isEmpty || findASCII(bytes, in: 0..<bytes.count, pattern: needle) != nil
+            }
+            var lo = 0
+            var hi = bytes.count
+            if let head = parts.first, !head.isEmpty {
+                guard hi - lo >= head.count, equalsASCII(bytes, at: lo, pattern: head) else { return false }
+                lo &+= head.count
+            }
+            if let tail = parts.last, !tail.isEmpty {
+                guard hi - lo >= tail.count, equalsASCII(bytes, at: hi - tail.count, pattern: tail) else { return false }
+                hi &-= tail.count
+            }
+            for mid in parts.dropFirst().dropLast() where !mid.isEmpty {
+                guard let pos = findASCII(bytes, in: lo..<hi, pattern: mid) else { return false }
+                lo = pos &+ mid.count
+            }
+            return true
+        }
+    }
+
+    private static let packageExtensionCache = OSAllocatedUnfairLock(initialState: [String: Bool]())
+    private static let spotlightIndexedCache = OSAllocatedUnfairLock(
+        initialState: [String: (indexed: Bool, at: ContinuousClock.Instant)]()
+    )
+
+    static func isPackageExtension(_ ext: String) -> Bool {
+        let lower = ext.lowercased()
+        if let cached = packageExtensionCache.withLock({ $0[lower] }) {
+            return cached
+        }
+        let isPkg = UTType(filenameExtension: lower, conformingTo: .directory)?.conforms(to: .package) == true
+        packageExtensionCache.withLock { $0[lower] = isPkg }
+        return isPkg
+    }
+
+    static func isPackageName(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard bytes.count > 1 else { return false }
+        var dotIndex = bytes.count - 1
+        while dotIndex > 0 {
+            if bytes[dotIndex] == 0x2E { break }
+            dotIndex &-= 1
+        }
+        guard dotIndex > 0, dotIndex + 1 < bytes.count else { return false }
+        let ext = String(decoding: UnsafeBufferPointer(rebasing: bytes[(dotIndex + 1)...]), as: UTF8.self)
+        return isPackageExtension(ext)
+    }
+
+    static func isPackageName(_ name: String) -> Bool {
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return false }
+        let extStart = name.index(after: dot)
+        guard extStart < name.endIndex else { return false }
+        return isPackageExtension(String(name[extStart...]))
+    }
+
+    func runSearch(in base: URL, limit: Int, cancel: CancelState, onBatch: @Sendable ([URL]) -> Void) {
+        let matcher = Matcher(search: self)
+        if let spotlightResults = spotlightSearch(in: base, limit: limit, matcher: matcher, cancel: cancel) {
+            if !cancel.isCancelled, !spotlightResults.isEmpty {
+                onBatch(spotlightResults)
+            }
+            return
+        }
+        guard !cancel.isCancelled else { return }
+        bfsSearch(in: base, limit: limit, matcher: matcher, cancel: cancel, onBatch: onBatch)
+    }
+
+    // MARK: - Spotlight MDQuery Path
+
+    static func normalizePath(_ path: String) -> String {
+        path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    static func escapeSpotlightLiteral(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        for ch in text {
+            switch ch {
+            case "\\", "\"", "*", "?":
+                out.append("\\")
+                out.append(ch)
+            default:
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    static func isSpotlightIndexed(_ basePath: String) -> Bool {
+        let unindexedPrefixes = ["/tmp", "/private/tmp", "/var", "/private/var", "/dev"]
+        if unindexedPrefixes.contains(where: { basePath == $0 || basePath.hasPrefix($0 + "/") }) {
+            return false
+        }
+        let now = ContinuousClock.now
+        if let cached = spotlightIndexedCache.withLock({ $0[basePath] }),
+           now - cached.at < .seconds(30) {
+            return cached.indexed
+        }
+        let indexed = probeSpotlight(basePath)
+        spotlightIndexedCache.withLock { cache in
+            if cache.count > 128 { cache.removeAll(keepingCapacity: true) }
+            cache[basePath] = (indexed, now)
+        }
+        return indexed
+    }
+
+    private static func probeSpotlight(_ basePath: String) -> Bool {
+        guard let probe = MDQueryCreate(kCFAllocatorDefault, "kMDItemFSName == \"*\"" as CFString, nil, nil) else {
+            return false
+        }
+        MDQuerySetSearchScope(probe, [basePath as CFString] as CFArray, 0)
+        MDQuerySetMaxCount(probe, 1)
+        guard MDQueryExecute(probe, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return false }
+        MDQueryDisableUpdates(probe)
+        return MDQueryGetResultCount(probe) > 0
+    }
+
+    func spotlightSearch(in base: URL, limit: Int, matcher: Matcher, cancel: CancelState) -> [URL]? {
+        guard regex == nil, maxDepth == nil, parts.contains(where: { !$0.isEmpty }), limit > 0 else {
+            return nil
+        }
+        let basePath = Self.normalizePath(base.resolvingSymlinksInPath().path)
+        guard Self.isSpotlightIndexed(basePath) else { return nil }
+
+        let escaped = parts.map { Self.escapeSpotlightLiteral($0) }
+        let pattern = hasWildcard ? escaped.joined(separator: "*") : "*\(escaped[0])*"
+        var queryStr = "kMDItemFSName == \"\(pattern)\"c"
+        switch kind {
+        case .folder:
+            queryStr += " && kMDItemContentTypeTree == \"public.directory\""
+        case .file:
+            queryStr += " && kMDItemContentTypeTree != \"public.directory\""
+        case .any:
+            break
+        }
+
+        guard let query = MDQueryCreate(kCFAllocatorDefault, queryStr as CFString, nil, nil) else {
+            return nil
+        }
+        MDQuerySetSearchScope(query, [basePath as CFString] as CFArray, 0)
+        let cap: Int? = limit < .max ? max(limit * 8, 500) : nil
+        if let cap {
+            MDQuerySetMaxCount(query, cap)
+        }
+
+        cancel.setActiveQuery(query)
+        let ok = MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue))
+        cancel.setActiveQuery(nil)
+        if cancel.isCancelled { return [] }
+        guard ok else { return nil }
+
+        MDQueryDisableUpdates(query)
+        let rawCount = MDQueryGetResultCount(query)
+        let childPrefix = basePath == "/" ? "/" : basePath + "/"
+
+        var candidates: [(depth: Int, path: String, url: URL)] = []
+        candidates.reserveCapacity(min(rawCount, limit == .max ? 256 : limit))
+
+        var st = stat()
+        for i in 0..<rawCount {
+            if cancel.isCancelled { return [] }
+            guard let ptr = MDQueryGetResultAtIndex(query, i) else { continue }
+            let item = Unmanaged<MDItem>.fromOpaque(ptr).takeUnretainedValue()
+            guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String,
+                  path.hasPrefix(childPrefix) else { continue }
+            let rel = path.dropFirst(childPrefix.count)
+            guard !rel.isEmpty else { continue }
+            let components = rel.split(separator: "/", omittingEmptySubsequences: false)
+            guard !components.isEmpty else { continue }
+
+            // 跳过路径任意一层是隐藏项，或上层属于包（如 .app）内部的内容
+            var skip = false
+            for idx in components.indices {
+                let comp = String(components[idx])
+                if comp.isEmpty || comp.hasPrefix(".") {
+                    skip = true
+                    break
+                }
+                if idx < components.count - 1, Self.isPackageName(comp) {
+                    skip = true
+                    break
+                }
+            }
+            if skip { continue }
+
+            let lastName = String(components[components.count - 1])
+            guard matcher.matches(name: lastName) else { continue }
+            guard lstat(path, &st) == 0 else { continue }
+            if (st.st_flags & UInt32(UF_HIDDEN)) != 0 { continue }
+
+            let isFolder = (st.st_mode & S_IFMT) == S_IFDIR
+            guard kind == .any || (kind == .folder) == isFolder else { continue }
+            candidates.append((components.count, path, URL(fileURLWithPath: path, isDirectory: isFolder)))
+        }
+
+        if let cap, rawCount >= cap, candidates.count < limit {
+            return nil
+        }
+
+        candidates.sort {
+            if $0.depth != $1.depth { return $0.depth < $1.depth }
+            return $0.path < $1.path
+        }
+        return Array(candidates.prefix(limit).map(\.url))
+    }
+
+    // MARK: - Parallel Level-by-Level BFS (getattrlistbulk)
+
+    func bfsSearch(in base: URL, limit: Int, matcher: Matcher, cancel: CancelState, onBatch: @Sendable ([URL]) -> Void) {
+        let rootPath = Self.normalizePath(base.path)
+        var currentLevel = [rootPath]
+        var depth = 1
+        var remaining = limit
+
+        let workersCap = max(4, ProcessInfo.processInfo.activeProcessorCount)
+
+        while !currentLevel.isEmpty, remaining > 0, !cancel.isCancelled {
+            let canDescend = maxDepth.map { depth < $0 } ?? true
+
+            if currentLevel.count == 1 {
+                var nextDirs: [String] = []
+                var matches: [URL] = []
+                Self.readDirectory(
+                    dirPath: currentLevel[0],
+                    kind: kind,
+                    canDescend: canDescend,
+                    matcher: matcher,
+                    cancel: cancel,
+                    nextDirs: &nextDirs
+                ) { url in
+                    matches.append(url)
+                    if matches.count >= 16 || matches.count >= remaining {
+                        let emitCount = min(matches.count, remaining)
+                        if emitCount > 0 {
+                            onBatch(Array(matches.prefix(emitCount)))
+                            remaining -= emitCount
+                        }
+                        matches.removeAll(keepingCapacity: true)
+                    }
+                    return remaining > 0
+                }
+                if !matches.isEmpty, remaining > 0 {
+                    let emitCount = min(matches.count, remaining)
+                    onBatch(Array(matches.prefix(emitCount)))
+                    remaining -= emitCount
+                }
+                currentLevel = nextDirs
+                depth += 1
+                continue
+            }
+
+            let levelDirs = currentLevel
+            let levelCount = levelDirs.count
+            let workerCount = min(levelCount, workersCap)
+            let sharedState = OSAllocatedUnfairLock(initialState: (cursor: 0, remaining: remaining))
+            let batchLock = OSAllocatedUnfairLock(initialState: ())
+            let nextDirBuckets = OSAllocatedUnfairLock(initialState: [[String]](repeating: [], count: workerCount))
+
+            DispatchQueue.concurrentPerform(iterations: workerCount) { workerIdx in
+                var localNext: [String] = []
+                var localMatches: [URL] = []
+
+                func flushMatches() {
+                    guard !localMatches.isEmpty else { return }
+                    let pending = localMatches
+                    localMatches.removeAll(keepingCapacity: true)
+                    let toEmit: [URL] = sharedState.withLock { s in
+                        guard s.remaining > 0 else { return [] }
+                        let take = min(pending.count, s.remaining)
+                        s.remaining -= take
+                        return Array(pending.prefix(take))
+                    }
+                    if !toEmit.isEmpty {
+                        batchLock.withLock { _ in onBatch(toEmit) }
+                    }
+                }
+
+                while !cancel.isCancelled {
+                    let range: Range<Int>? = sharedState.withLock { s in
+                        guard s.remaining > 0, s.cursor < levelCount else { return nil }
+                        let start = s.cursor
+                        let end = min(start + 2, levelCount)
+                        s.cursor = end
+                        return start..<end
+                    }
+                    guard let range else { break }
+
+                    for dirIdx in range {
+                        if cancel.isCancelled { break }
+                        let hasBudget = sharedState.withLock { $0.remaining > 0 }
+                        if !hasBudget { break }
+
+                        Self.readDirectory(
+                            dirPath: levelDirs[dirIdx],
+                            kind: kind,
+                            canDescend: canDescend,
+                            matcher: matcher,
+                            cancel: cancel,
+                            nextDirs: &localNext
+                        ) { url in
+                            localMatches.append(url)
+                            if localMatches.count >= 16 {
+                                flushMatches()
+                                return sharedState.withLock { $0.remaining > 0 }
+                            }
+                            return true
+                        }
+                    }
+                    flushMatches()
+                }
+
+                if !localNext.isEmpty {
+                    let collectedNext = localNext
+                    nextDirBuckets.withLock { $0[workerIdx] = collectedNext }
+                }
+            }
+
+            remaining = sharedState.withLock { $0.remaining }
+            guard remaining > 0, canDescend, !cancel.isCancelled else { break }
+
+            let buckets = nextDirBuckets.withLock { $0 }
+            let totalNext = buckets.reduce(0) { $0 + $1.count }
+            var nextLevel: [String] = []
+            nextLevel.reserveCapacity(totalNext)
+            for bucket in buckets {
+                nextLevel.append(contentsOf: bucket)
+            }
+            currentLevel = nextLevel
+            depth += 1
+        }
+    }
+
+    private static func readDirectory(
+        dirPath: String,
+        kind: Kind,
+        canDescend: Bool,
+        matcher: Matcher,
+        cancel: CancelState,
+        nextDirs: inout [String],
+        onMatch: (URL) -> Bool
+    ) {
+        let fd = open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+
+        var attrList = attrlist()
+        attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrList.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS)
+            | UInt32(ATTR_CMN_NAME)
+            | UInt32(ATTR_CMN_OBJTYPE)
+            | UInt32(ATTR_CMN_FNDRINFO)
+            | UInt32(ATTR_CMN_FLAGS)
+
+        let bufferSize = 65536
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+        guard let baseAddr = buffer.baseAddress else { return }
+
+        let childPrefix = dirPath == "/" ? "/" : dirPath + "/"
+
+        while !cancel.isCancelled {
+            let count = getattrlistbulk(fd, &attrList, baseAddr, bufferSize, UInt64(FSOPT_NOFOLLOW))
+            if count == 0 { return }
+            if count < 0 {
+                if errno == ENOTSUP || errno == EINVAL || errno == EOPNOTSUPP {
+                    readDirectoryPOSIX(
+                        dirPath: dirPath,
+                        childPrefix: childPrefix,
+                        kind: kind,
+                        canDescend: canDescend,
+                        matcher: matcher,
+                        cancel: cancel,
+                        nextDirs: &nextDirs,
+                        onMatch: onMatch
+                    )
+                }
+                return
+            }
+
+            var entryPtr = UnsafeRawPointer(baseAddr)
+            for _ in 0..<count {
+                if cancel.isCancelled { return }
+                let entryLen = Int(entryPtr.loadUnaligned(as: UInt32.self))
+                guard entryLen > 0 else { break }
+                let nextEntryPtr = entryPtr.advanced(by: entryLen)
+                defer { entryPtr = nextEntryPtr }
+
+                var cursor = entryPtr.advanced(by: MemoryLayout<UInt32>.size)
+                let returned = cursor.loadUnaligned(as: attribute_set_t.self)
+                cursor = cursor.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                var nameStart: UnsafePointer<UInt8>?
+                var nameLen = 0
+                if (returned.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
+                    let nameRef = cursor.loadUnaligned(as: attrreference_t.self)
+                    let strPtr = cursor.advanced(by: Int(nameRef.attr_dataoffset)).assumingMemoryBound(to: UInt8.self)
+                    var len = Int(nameRef.attr_length)
+                    while len > 0 && strPtr[len - 1] == 0 { len &-= 1 }
+                    nameStart = strPtr
+                    nameLen = len
+                    cursor = cursor.advanced(by: MemoryLayout<attrreference_t>.size)
+                }
+
+                var isFolder = false
+                if (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
+                    let objType = cursor.loadUnaligned(as: UInt32.self)
+                    isFolder = objType == VDIR.rawValue
+                    cursor = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                }
+
+                var finderFlags: UInt16 = 0
+                if (returned.commonattr & UInt32(ATTR_CMN_FNDRINFO)) != 0 {
+                    let b0 = cursor.load(fromByteOffset: 8, as: UInt8.self)
+                    let b1 = cursor.load(fromByteOffset: 9, as: UInt8.self)
+                    finderFlags = (UInt16(b0) << 8) | UInt16(b1)
+                    cursor = cursor.advanced(by: 32)
+                }
+
+                var bsdFlags: UInt32 = 0
+                if (returned.commonattr & UInt32(ATTR_CMN_FLAGS)) != 0 {
+                    bsdFlags = cursor.loadUnaligned(as: UInt32.self)
+                }
+
+                guard let namePtr = nameStart, nameLen > 0 else { continue }
+                // 跳过点文件、UF_HIDDEN 与 Finder kIsInvisible (0x4000)
+                if namePtr[0] == 0x2E { continue }
+                if (bsdFlags & UInt32(UF_HIDDEN)) != 0 { continue }
+                if (finderFlags & 0x4000) != 0 { continue }
+
+                let nameBuf = UnsafeBufferPointer(start: namePtr, count: nameLen)
+                let wantMatch = (kind == .any || (kind == .folder) == isFolder) && matcher.matchesUTF8(nameBuf)
+                let shouldDescend = isFolder && canDescend && (finderFlags & 0x2000) == 0 && !isPackageName(nameBuf)
+
+                if !wantMatch && !shouldDescend { continue }
+
+                let name = String(decoding: nameBuf, as: UTF8.self)
+                let childPath = childPrefix + name
+                if shouldDescend {
+                    nextDirs.append(childPath)
+                }
+                if wantMatch {
+                    let url = URL(fileURLWithPath: childPath, isDirectory: isFolder)
+                    if !onMatch(url) { return }
+                }
+            }
+        }
+    }
+
+    private static func readDirectoryPOSIX(
+        dirPath: String,
+        childPrefix: String,
+        kind: Kind,
+        canDescend: Bool,
+        matcher: Matcher,
+        cancel: CancelState,
+        nextDirs: inout [String],
+        onMatch: (URL) -> Bool
+    ) {
+        guard let dir = opendir(dirPath) else { return }
+        defer { closedir(dir) }
+
+        var st = stat()
+        while !cancel.isCancelled, let entry = readdir(dir) {
+            let nameLen = Int(entry.pointee.d_namlen)
+            guard nameLen > 0 else { continue }
+            let continueLoop: Bool = withUnsafePointer(to: &entry.pointee.d_name) { tuplePtr in
+                tuplePtr.withMemoryRebound(to: UInt8.self, capacity: nameLen) { namePtr in
+                    if namePtr[0] == 0x2E { return true }
+                    let nameBuf = UnsafeBufferPointer(start: namePtr, count: nameLen)
+                    let name = String(decoding: nameBuf, as: UTF8.self)
+                    let childPath = childPrefix + name
+
+                    var isFolder = false
+                    var bsdFlags: UInt32 = 0
+                    let dType = Int32(entry.pointee.d_type)
+                    if dType == DT_DIR {
+                        isFolder = true
+                    } else if dType == DT_UNKNOWN {
+                        guard lstat(childPath, &st) == 0 else { return true }
+                        bsdFlags = st.st_flags
+                        isFolder = (st.st_mode & S_IFMT) == S_IFDIR
+                    } else if dType == DT_REG || dType == DT_LNK {
+                        isFolder = false
+                    }
+                    if (bsdFlags & UInt32(UF_HIDDEN)) != 0 { return true }
+
+                    let wantMatch = (kind == .any || (kind == .folder) == isFolder) && matcher.matchesUTF8(nameBuf)
+                    let shouldDescend = isFolder && canDescend && !isPackageName(nameBuf)
+
+                    if shouldDescend {
+                        nextDirs.append(childPath)
+                    }
+                    if wantMatch {
+                        let url = URL(fileURLWithPath: childPath, isDirectory: isFolder)
+                        return onMatch(url)
+                    }
+                    return true
+                }
+            }
+            if !continueLoop { return }
+        }
     }
 }
