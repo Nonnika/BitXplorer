@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="{{ site.lang | default: 'zh-CN' }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if page.title %}{{ page.title }} · {{ site.title }}{% else %}{{ site.title }}{% endif %}</title>
+  <meta name="description" content="{{ page.description | default: site.description }}">
+  <link rel="stylesheet" href="{{ '/assets/style.css' | relative_url }}">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="{{ '/' | relative_url }}">{{ site.title }}</a>
+      <nav class="nav" aria-label="文档导航">
+        <a href="{{ '/' | relative_url }}"{% if page.url == '/' or page.url == '/index.html' %} class="active"{% endif %}>首页</a>
+        <a href="{{ '/commands.html' | relative_url }}"{% if page.url == '/commands.html' %} class="active"{% endif %}>命令手册</a>
+        <a href="{{ '/development-guide.html' | relative_url }}"{% if page.url == '/development-guide.html' %} class="active"{% endif %}>开发指南</a>
+        <a href="https://github.com/Nonnika/BitXplorer" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Nonnika/BitXplorer/releases" target="_blank" rel="noopener">Releases</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container content">
+    {{ content }}
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>BitXplore · MIT License</span>
+      <a href="https://github.com/Nonnika/BitXplorer" target="_blank" rel="noopener">Nonnika/BitXplorer</a>
+    </div>
+  </footer>
+</body>
+</html>

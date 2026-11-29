@@ -2,7 +2,7 @@
 
 原生 SwiftUI 打造的 macOS 文件管理器：双栏视图、全键盘操作、像文件夹一样浏览 ZIP，零第三方依赖。
 
-开发流程（环境准备、日常构建、代码规范、发布与升级）见 [docs/development-guide.md](docs/development-guide.md)。下载安装包请到 [Releases](https://github.com/Nonnika/BitXplorer/releases)。
+命令面板与快捷键说明见 [docs/commands.md](docs/commands.md)，开发流程（环境准备、日常构建、代码规范、发布与升级）见 [docs/development-guide.md](docs/development-guide.md)，在线文档见 [BitXplore Docs](https://nonnika.github.io/BitXplorer/)。下载安装包请到 [Releases](https://github.com/Nonnika/BitXplorer/releases)。
 
 ## 截图
 
@@ -157,7 +157,10 @@ BitXplorer/
 ├── generate_icon.swift            # 用代码生成 App 图标
 ├── generate_dmg_background.swift  # 生成 dmg 安装窗口背景（打包时自动调用）
 ├── scripts/zip_check/             # ZIP / 压缩解压 / 路径解析自检
-├── docs/development-guide.md      # 开发流程
+├── docs/                          # GitHub Pages 文档站点
+│   ├── index.md                   # 文档首页
+│   ├── commands.md                # 命令面板与快捷键手册
+│   └── development-guide.md       # 开发流程
 └── Sources/BitXplore/
     ├── AppVersion.swift           # 版本号定义
     ├── BitXploreApp.swift         # 入口、菜单命令、关于窗口
