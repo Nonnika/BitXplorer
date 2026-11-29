@@ -1,8 +1,8 @@
 title: BitXplore
 description: 原生 SwiftUI 打造的 macOS 双栏文件管理器文档
 lang: zh-CN
-url: "https://nonnika.github.io"
-baseurl: "/BitXplorer"
+url: "https://bitxplore.alphazero.top"
+baseurl: ""
 
 markdown: kramdown
 kramdown:
