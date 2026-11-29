@@ -1,0 +1,755 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BitXplore · 原生双栏 macOS 文件管理器</title>
+  <meta name="description" content="纯 SwiftUI 打造的 macOS 双栏文件管理器，支持像文件夹一样浏览 ZIP、全键盘与 Vim 键位操作、命令面板与批量重命名。">
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body class="home">
+  <header class="site-header" id="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <img src="/assets/app-icon.png" alt="BitXplore 图标" width="24" height="24">
+        <span>BitXplore</span>
+      </a>
+      <nav class="nav" aria-label="主导航">
+        <a href="/commands.html">命令手册</a>
+        <a href="/development-guide.html">开发指南</a>
+        <a href="https://github.com/Nonnika/BitXplorer" target="_blank" rel="noopener">GitHub</a>
+        <a href="#download">下载</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-copy">
+          <h1>原生双栏，全键盘掌控文件</h1>
+          <p class="hero-subtitle">纯 SwiftUI 打造的 macOS 文件管理器，像文件夹一样浏览 ZIP，支持 Vim 键位与命令面板。</p>
+          <div class="hero-action">
+            <a class="btn-primary" href="https://github.com/Nonnika/BitXplorer/releases/download/v1.4.0/BitXplore_1.4.0-universal.dmg">下载 macOS 通用版</a>
+          </div>
+        </div>
+
+        <div class="hero-stage">
+          <div class="stage-controls">
+            <div class="segmented" role="tablist" aria-label="界面预览切换">
+              <button type="button" role="tab" aria-selected="true" data-shot="main">双栏与 ZIP</button>
+              <button type="button" role="tab" aria-selected="false" data-shot="palette">命令面板</button>
+            </div>
+          </div>
+          <div class="stage-frame">
+            <img class="stage-shot is-active" id="shot-main" src="/assets/screenshot-main.png" alt="BitXplore 双栏视图：左栏浏览普通目录，右栏直接进入 ZIP 压缩包查看目录" width="1800" height="1131">
+            <img class="stage-shot" id="shot-palette" src="/assets/screenshot-palette.png" alt="BitXplore 命令面板：输入路径直接跳转到目录或 ZIP 包" width="1800" height="1131">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="palette">
+      <div class="container">
+        <div class="section-header">
+          <h2>命令面板，输入即见结果</h2>
+          <p>按 ⌘⌥P，或在文件列表中直接按 : 或 / 呼出命令面板。支持带语法高亮的路径直达、实时目录搜索与可预览冲突的批量重命名，可以直接在下方试着输入。</p>
+        </div>
+
+        <div class="workbench-toolbar">
+          <div class="segmented" role="tablist" aria-label="命令模式示例">
+            <button type="button" role="tab" aria-selected="true" data-cmd=">> ./assets.zip/素材包">路径前往</button>
+            <button type="button" role="tab" aria-selected="false" data-cmd="/*.md/d:2/f">文件搜索</button>
+            <button type="button" role="tab" aria-selected="false" data-cmd="%s/$(/*.jpg/f)/.jpg/-$DATETIME(yymmdd).jpg">批量改名</button>
+          </div>
+        </div>
+
+        <div class="palette-shell">
+          <div class="palette-input-row">
+            <span class="palette-glyph" id="palette-glyph" aria-hidden="true">→</span>
+            <div class="palette-editor">
+              <div class="palette-highlight" id="palette-highlight" aria-hidden="true"></div>
+              <input class="palette-input" id="palette-input" type="text" value=">> ./assets.zip/素材包" spellcheck="false" autocomplete="off" aria-label="命令面板演示输入框">
+            </div>
+          </div>
+          <div class="palette-results" id="palette-results"></div>
+          <div class="palette-status" id="palette-status"></div>
+        </div>
+
+        <a class="text-link" href="/commands.html">阅读完整命令手册 →</a>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>专为日常高频操作打磨</h2>
+          <p>零第三方依赖，围绕 macOS 原生控件与键盘工作流构建，常用动作一步到位。</p>
+        </div>
+
+        <div class="editorial-list">
+          <div class="editorial-row">
+            <div class="editorial-copy">
+              <h3>一屏双栏，拖拽直达</h3>
+              <p>⌘D 随时展开或收起双栏，⌘← 与 ⌘→ 切换活动栏，栏间直接拖放文件，支持按住 ⌥ 复制与双击分隔条恢复等分。</p>
+            </div>
+            <div class="editorial-specimen">
+              <div class="keycaps" aria-label="双栏快捷键">
+                <span class="keycap">⌘D</span>
+                <span class="keycap">⌘←</span>
+                <span class="keycap">⌘→</span>
+                <span class="keycap">⌘[</span>
+                <span class="keycap">⌘]</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="editorial-row">
+            <div class="editorial-copy">
+              <h3>把 ZIP 当文件夹打开</h3>
+              <p>无需提前解压即可进入压缩包浏览、Quick Look 预览、打开或拖出内容，把文件拖入包内即可直接加入归档，兼容中文文件名与 ZIP64。</p>
+            </div>
+            <div class="editorial-specimen">
+              <div class="specimen-line">
+                <span>assets.zip / 素材包 / 说明.txt</span>
+                <span class="specimen-muted">直接进入</span>
+              </div>
+              <div class="specimen-line">
+                <span>拖入文件到 ZIP 列表</span>
+                <span class="specimen-muted">自动写入归档</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="editorial-row">
+            <div class="editorial-copy">
+              <h3>手不离键盘的 Vim 操控</h3>
+              <p>文件列表默认支持 Vim Normal 键位，长按 hjkl 可连续移动与进出目录，搭配 gg / G、Ctrl-d / Ctrl-u 与 yy / dd / p 完成日常操作。</p>
+            </div>
+            <div class="editorial-specimen">
+              <div class="keycaps" aria-label="Vim 键位">
+                <span class="keycap">j</span>
+                <span class="keycap">k</span>
+                <span class="keycap">h</span>
+                <span class="keycap">l</span>
+                <span class="keycap">gg</span>
+                <span class="keycap">G</span>
+                <span class="keycap">yy</span>
+                <span class="keycap">dd</span>
+                <span class="keycap">p</span>
+                <span class="keycap">cw</span>
+                <span class="keycap">/</span>
+                <span class="keycap">:</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="editorial-row">
+            <div class="editorial-copy">
+              <h3>右键直连任意终端与神奇重命名</h3>
+              <p>自动识别已安装终端并在当前路径打开，多选文件后可用图形化「神奇重命名…」预览通配符、正则与日期变量改名结果。</p>
+            </div>
+            <div class="editorial-specimen">
+              <div class="specimen-line">
+                <span>IMG_$REGX(\d+)</span>
+                <span class="specimen-muted">查找规则</span>
+              </div>
+              <div class="specimen-line">
+                <span>$DATETIME(yymmdd)-$FILENAME</span>
+                <span class="specimen-muted">实时预览重名检查</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>相比访达，少一步绕路</h2>
+        </div>
+
+        <div class="compare-table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>场景</th>
+                <th>访达（Finder）</th>
+                <th>BitXplore</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>双栏整理</td>
+                <td>需要打开两个窗口或反复切标签页</td>
+                <td><code>⌘D</code> 一键双栏，栏间直接拖拽，<code>⌘←</code> / <code>⌘→</code> 切换</td>
+              </tr>
+              <tr>
+                <td>查看压缩包</td>
+                <td>必须先解压出完整文件夹</td>
+                <td>直接进入 ZIP 浏览、空格预览，拖入即加入压缩包</td>
+              </tr>
+              <tr>
+                <td>前往路径</td>
+                <td>仅识别规范路径格式</td>
+                <td>命令面板 <code>&gt;&gt;</code> 兼容引号、<code>file://</code>、终端转义与相对路径</td>
+              </tr>
+              <tr>
+                <td>键盘导航</td>
+                <td>进入目录需按 <code>⌘↓</code>，<code>→</code> 仅展开</td>
+                <td><code>→</code> 进入、<code>←</code> 返回并选中来处，并支持 Vim 键位</td>
+              </tr>
+              <tr>
+                <td>打开终端</td>
+                <td>需在系统服务里手动启用</td>
+                <td>右键「在终端中打开」自动列出已安装终端，也可自选应用</td>
+              </tr>
+              <tr>
+                <td>复制路径</td>
+                <td>需要按住 <code>⌥</code> 才会出现菜单项</td>
+                <td>右键直接复制路径或名称，多选自动按行拼接</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="closing-stage" id="download">
+      <div class="container closing-inner">
+        <img class="closing-icon" src="/assets/app-icon.png" alt="BitXplore 图标" width="64" height="64">
+        <h2>为 macOS 27 原生打造</h2>
+        <p>零第三方依赖，MIT 协议开源，原生提供通用版、Apple Silicon 与 Intel 安装包。</p>
+
+        <div class="segmented" role="tablist" aria-label="选择处理器架构">
+          <button type="button" role="tab" aria-selected="true" data-arch="universal">Universal 通用版</button>
+          <button type="button" role="tab" aria-selected="false" data-arch="arm64">Apple Silicon</button>
+          <button type="button" role="tab" aria-selected="false" data-arch="amd64">Intel</button>
+        </div>
+
+        <div class="closing-actions">
+          <a class="btn-primary" id="download-btn" href="https://github.com/Nonnika/BitXplorer/releases/download/v1.4.0/BitXplore_1.4.0-universal.dmg">下载 v1.4.0 通用版</a>
+        </div>
+
+        <div class="closing-links">
+          <a href="/commands.html">命令手册</a>
+          <a href="/development-guide.html">开发指南</a>
+          <a href="https://github.com/Nonnika/BitXplorer/releases" target="_blank" rel="noopener">查看全部版本</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>BitXplore · MIT License</span>
+      <div class="footer-links">
+        <a href="/commands.html">命令手册</a>
+        <a href="/development-guide.html">开发指南</a>
+        <a href="https://github.com/Nonnika/BitXplorer" target="_blank" rel="noopener">Nonnika/BitXplorer</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const header = document.getElementById('site-header');
+      function updateHeader() {
+        header.classList.toggle('scrolled', window.scrollY > 12);
+      }
+      updateHeader();
+      window.addEventListener('scroll', updateHeader, { passive: true });
+
+      const shotTabs = document.querySelectorAll('[data-shot]');
+      const shots = {
+        main: document.getElementById('shot-main'),
+        palette: document.getElementById('shot-palette')
+      };
+      shotTabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          const target = tab.getAttribute('data-shot');
+          shotTabs.forEach(function (btn) {
+            btn.setAttribute('aria-selected', btn === tab ? 'true' : 'false');
+          });
+          Object.keys(shots).forEach(function (key) {
+            shots[key].classList.toggle('is-active', key === target);
+          });
+        });
+      });
+
+      const archLinks = {
+        universal: {
+          label: '下载 v1.4.0 通用版',
+          href: 'https://github.com/Nonnika/BitXplorer/releases/download/v1.4.0/BitXplore_1.4.0-universal.dmg'
+        },
+        arm64: {
+          label: '下载 v1.4.0 Apple Silicon',
+          href: 'https://github.com/Nonnika/BitXplorer/releases/download/v1.4.0/BitXplore_1.4.0-arm64.dmg'
+        },
+        amd64: {
+          label: '下载 v1.4.0 Intel',
+          href: 'https://github.com/Nonnika/BitXplorer/releases/download/v1.4.0/BitXplore_1.4.0-amd64.dmg'
+        }
+      };
+      const downloadBtn = document.getElementById('download-btn');
+      const archTabs = document.querySelectorAll('[data-arch]');
+      archTabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          const arch = tab.getAttribute('data-arch');
+          const info = archLinks[arch];
+          if (!info) return;
+          archTabs.forEach(function (btn) {
+            btn.setAttribute('aria-selected', btn === tab ? 'true' : 'false');
+          });
+          downloadBtn.textContent = info.label;
+          downloadBtn.href = info.href;
+        });
+      });
+
+      const sampleFiles = [
+        { name: 'README.md', dir: '当前目录', depth: 1, isDir: false },
+        { name: 'commands.md', dir: 'docs', depth: 2, isDir: false },
+        { name: 'development-guide.md', dir: 'docs', depth: 2, isDir: false },
+        { name: 'AppVersion.swift', dir: 'Sources/BitXplore', depth: 3, isDir: false },
+        { name: 'cover.jpg', dir: 'photos', depth: 2, isDir: false },
+        { name: 'poster.jpg', dir: 'photos', depth: 2, isDir: false },
+        { name: 'IMG_001.png', dir: 'photos', depth: 2, isDir: false },
+        { name: 'assets.zip', dir: '当前目录', depth: 1, isDir: true },
+        { name: 'Sources', dir: '当前目录', depth: 1, isDir: true }
+      ];
+
+      function escapeHtml(str) {
+        return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }
+
+      function groupEnd(str, open) {
+        let depth = 0;
+        for (let i = open; i < str.length; i++) {
+          if (str[i] === '\\') { i++; continue; }
+          if (str[i] === '(') depth++;
+          if (str[i] === ')') {
+            depth--;
+            if (depth === 0) return i;
+          }
+        }
+        return str.length;
+      }
+
+      function highlightCommand(text) {
+        const tokens = [];
+        function add(start, end, kind) {
+          if (start < end) tokens.push({ start: start, end: end, kind: kind });
+        }
+        function pathEscapes(start, end) {
+          for (let i = start; i < end; i++) {
+            if (text[i] === '\\' && i + 1 < end) {
+              add(i, i + 2, 'escape');
+              i++;
+            }
+          }
+        }
+        function group(open, close, kindFn) {
+          for (let j = open + 1; j < close; j++) {
+            if (text[j] === '\\' && j + 1 < close) {
+              add(j, j + 2, 'escape');
+              j++;
+              continue;
+            }
+            add(j, j + 1, kindFn(text[j]));
+          }
+        }
+        function variable(start, end) {
+          let i = start + 1;
+          if (i < end && text[i] === '(') {
+            const close = groupEnd(text, i);
+            add(start, i + 1, 'variable');
+            parseCmd(i + 1, Math.min(close, end));
+            add(close, Math.min(close + 1, end), 'variable');
+            return Math.min(close + 1, end);
+          }
+          while (i < end && /[A-Za-z_]/.test(text[i])) i++;
+          const name = text.slice(start + 1, i);
+          const known = ['FILENAME', 'SUFFIX', 'DATETIME', 'REGX'];
+          if (known.includes(name) || (i === end && known.some(function (k) { return k.indexOf(name) === 0; }))) {
+            add(start, i, 'variable');
+          } else {
+            add(start, Math.max(i, start + 1), 'error');
+          }
+          if ((name === 'DATETIME' || name === 'REGX') && i < end && text[i] === '(') {
+            const close = groupEnd(text, i);
+            add(i, i + 1, 'variable');
+            const isDate = name === 'DATETIME';
+            group(i, Math.min(close, end), function (ch) {
+              return isDate && 'ymdYMD'.indexOf(ch) >= 0 ? 'keyword' : 'argument';
+            });
+            add(close, Math.min(close + 1, end), 'variable');
+            return Math.min(close + 1, end);
+          }
+          return i;
+        }
+        function parseSearch(start, end) {
+          add(start, start + 1, 'separator');
+          let i = start + 1;
+          let nameEnd = text.indexOf('/', i);
+          if (nameEnd === -1 || nameEnd > end) nameEnd = end;
+          if (text.slice(i, nameEnd).indexOf('$REGX(') === 0) {
+            const close = text[nameEnd - 1] === ')' && nameEnd - i > 6 ? nameEnd - 1 : nameEnd;
+            add(i, i + 6, 'variable');
+            group(i + 5, close, function () { return 'argument'; });
+            add(close, nameEnd, 'variable');
+            i = nameEnd;
+          }
+          while (i < end && text[i] !== '/') {
+            if (text[i] === '\\' && i + 1 < end && text[i + 1] !== '/') {
+              add(i, i + 2, 'escape');
+              i += 2;
+              continue;
+            }
+            if (text[i] === '*') add(i, i + 1, 'wildcard');
+            i++;
+          }
+          while (i < end) {
+            add(i, i + 1, 'separator');
+            i++;
+            const s = i;
+            while (i < end && text[i] !== '/') i++;
+            const opt = text.slice(s, i).trim().toLowerCase();
+            if (!opt) continue;
+            const valid = opt === 'g' || opt === 'f' || opt === 'd' || (/^d:[1-9]\d*$/.test(opt));
+            add(s, i, valid ? 'keyword' : 'error');
+          }
+        }
+        function parseReplace(start, end) {
+          let i = start;
+          let field = 0;
+          while (i < end) {
+            const ch = text[i];
+            if (ch === '/') {
+              add(i, i + 1, 'separator');
+              field++;
+              i++;
+            } else if (ch === '*') {
+              if (field === 2) add(i, i + 1, 'wildcard');
+              i++;
+            } else if (ch === '\\') {
+              if (i + 1 < end && '/$*\\'.indexOf(text[i + 1]) >= 0) add(i, i + 2, 'escape');
+              i += 2;
+            } else if (ch === '$') {
+              i = variable(i, end);
+            } else {
+              i++;
+            }
+          }
+        }
+        function parseCmd(start, end) {
+          let i = start;
+          while (i < end && /\s/.test(text[i])) i++;
+          const slice = text.slice(i, end);
+          if (slice.indexOf('%s/') === 0) {
+            add(i, i + 2, 'keyword');
+            parseReplace(i + 2, end);
+          } else if (slice.indexOf('>>') === 0) {
+            add(i, i + 2, 'keyword');
+            pathEscapes(i + 2, end);
+          } else if (slice.indexOf('/') === 0) {
+            parseSearch(i, end);
+          } else {
+            pathEscapes(i, end);
+          }
+        }
+        parseCmd(0, text.length);
+        tokens.sort(function (a, b) { return a.start - b.start; });
+        let out = '';
+        let cursor = 0;
+        tokens.forEach(function (tok) {
+          if (tok.start < cursor) return;
+          if (tok.start > cursor) out += escapeHtml(text.slice(cursor, tok.start));
+          out += '<span class="tok-' + tok.kind + '">' + escapeHtml(text.slice(tok.start, tok.end)) + '</span>';
+          cursor = tok.end;
+        });
+        if (cursor < text.length) out += escapeHtml(text.slice(cursor));
+        return out;
+      }
+
+      function todayFormatted(fmt) {
+        const now = new Date();
+        const y = now.getFullYear();
+        const m = now.getMonth() + 1;
+        const d = now.getDate();
+        let out = '';
+        for (let i = 0; i < fmt.length; ) {
+          if (fmt[i] === '\\' && i + 1 < fmt.length) {
+            out += fmt[i + 1];
+            i += 2;
+            continue;
+          }
+          const ch = fmt[i];
+          let j = i;
+          while (j < fmt.length && fmt[j] === ch) j++;
+          const full = j - i > 1;
+          const lower = ch.toLowerCase();
+          if (lower === 'y') out += full ? String(y) : String(y % 100).padStart(2, '0');
+          else if (lower === 'm') out += full ? String(m).padStart(2, '0') : String(m);
+          else if (lower === 'd') out += full ? String(d).padStart(2, '0') : String(d);
+          else out += fmt.slice(i, j);
+          i = j;
+        }
+        return out;
+      }
+
+      function matchSearch(queryStr) {
+        const segments = queryStr.slice(1).split('/').map(function (s) { return s.trim(); });
+        const name = segments[0] || '';
+        let maxDepth = null;
+        let kind = 'any';
+        let seenScope = false;
+        let seenKind = false;
+        for (let i = 1; i < segments.length; i++) {
+          const opt = segments[i].toLowerCase();
+          if (!opt) continue;
+          if (opt === 'g' && !seenScope) { seenScope = true; }
+          else if (/^d:[1-9]\d*$/.test(opt) && !seenScope) { maxDepth = parseInt(opt.slice(2), 10); seenScope = true; }
+          else if (opt === 'f' && !seenKind) { kind = 'file'; seenKind = true; }
+          else if (opt === 'd' && !seenKind) { kind = 'folder'; seenKind = true; }
+          else { return { error: '无法识别「' + segments[i] + '」：范围用 g 或 d:层数，类型用 f 或 d' }; }
+        }
+        let matcher;
+        if (name.indexOf('$REGX(') === 0) {
+          if (name.slice(-1) !== ')' || name.length <= 6) return { error: '$REGX(…) 有误：缺少右括号' };
+          try {
+            const re = new RegExp(name.slice(6, -1), 'i');
+            matcher = function (fn) { return re.test(fn); };
+          } catch (e) {
+            return { error: '$REGX(…) 有误：正则表达式不合法' };
+          }
+        } else {
+          const parts = [''];
+          let esc = false;
+          for (let k = 0; k < name.length; k++) {
+            if (esc) { parts[parts.length - 1] += name[k]; esc = false; }
+            else if (name[k] === '\\') { esc = true; }
+            else if (name[k] === '*') { parts.push(''); }
+            else { parts[parts.length - 1] += name[k]; }
+          }
+          if (esc) parts[parts.length - 1] += '\\';
+          if (parts.length === 1) {
+            const needle = parts[0].toLowerCase();
+            matcher = function (fn) { return !needle || fn.toLowerCase().indexOf(needle) >= 0; };
+          } else {
+            const rx = '^' + parts.map(function (p) { return p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('.*') + '$';
+            const re = new RegExp(rx, 'i');
+            matcher = function (fn) { return re.test(fn); };
+          }
+        }
+        const items = sampleFiles.filter(function (item) {
+          if (maxDepth !== null && item.depth > maxDepth) return false;
+          if (kind === 'file' && item.isDir) return false;
+          if (kind === 'folder' && !item.isDir) return false;
+          return matcher(item.name);
+        });
+        return { items: items };
+      }
+
+      const paletteInput = document.getElementById('palette-input');
+      const paletteHighlight = document.getElementById('palette-highlight');
+      const paletteGlyph = document.getElementById('palette-glyph');
+      const paletteResults = document.getElementById('palette-results');
+      const paletteStatus = document.getElementById('palette-status');
+      const cmdTabs = document.querySelectorAll('[data-cmd]');
+
+      function renderRows(rows) {
+        paletteResults.innerHTML = '';
+        rows.forEach(function (row, idx) {
+          const el = document.createElement('div');
+          el.className = 'palette-row' + (row.active ? ' is-active' : '');
+          const main = document.createElement('span');
+          main.className = 'palette-row-main';
+          main.textContent = row.main;
+          const detail = document.createElement('span');
+          detail.className = 'palette-row-detail' + (row.warn ? ' is-warn' : '');
+          detail.textContent = row.detail;
+          el.appendChild(main);
+          el.appendChild(detail);
+          paletteResults.appendChild(el);
+        });
+      }
+
+      function updatePalette() {
+        const val = paletteInput.value;
+        const trimmed = val.trim();
+        paletteHighlight.innerHTML = highlightCommand(val);
+        paletteHighlight.scrollLeft = paletteInput.scrollLeft;
+
+        if (val.trimStart().indexOf('%s/') === 0) {
+          paletteGlyph.textContent = '⇄';
+          const body = val.trimStart().slice(3);
+          const fields = [];
+          let cur = '';
+          let depth = 0;
+          for (let i = 0; i < body.length; i++) {
+            const ch = body[i];
+            if (ch === '\\' && i + 1 < body.length) { cur += ch + body[i + 1]; i++; continue; }
+            if (ch === '(') depth++;
+            if (ch === ')' && depth > 0) depth--;
+            if (ch === '/' && depth === 0) { fields.push(cur); cur = ''; continue; }
+            cur += ch;
+          }
+          fields.push(cur);
+          if (fields.length === 4 && fields[3] === '') fields.pop();
+          if (fields.length < 3) {
+            renderRows([]);
+            paletteStatus.textContent = '语法：%s/<路径 | $(命令)>/<目标>/<替换>';
+            return;
+          }
+          const pathField = fields[0];
+          const targetField = fields[1];
+          const replaceField = fields[2];
+          if (!targetField) {
+            renderRows([]);
+            paletteStatus.textContent = '要替换的文本不能为空';
+            return;
+          }
+          let candidates = sampleFiles.filter(function (f) { return !f.isDir; });
+          if (pathField.indexOf('$(') === 0 && pathField.slice(-1) === ')') {
+            const inner = pathField.slice(2, -1).trim();
+            if (inner.indexOf('/') === 0) {
+              const res = matchSearch(inner);
+              if (res.error) {
+                renderRows([]);
+                paletteStatus.textContent = res.error;
+                return;
+              }
+              candidates = res.items.filter(function (f) { return !f.isDir; });
+            }
+          } else {
+            const cleanPath = pathField.replace(/\\\//g, '/').replace(/^\.\//, '');
+            candidates = candidates.filter(function (f) { return f.name === cleanPath; });
+          }
+          function expandPattern(str, fileName, isTarget) {
+            let pattern = '';
+            for (let i = 0; i < str.length; i++) {
+              const ch = str[i];
+              if (ch === '\\' && i + 1 < str.length) {
+                const next = str[i + 1];
+                const lit = '/$*\\'.indexOf(next) >= 0 ? next : '\\' + next;
+                pattern += isTarget ? lit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : lit;
+                i++;
+              } else if (ch === '*' && isTarget) {
+                pattern += '.*';
+              } else if (ch === '$') {
+                const rest = str.slice(i + 1);
+                if (rest.indexOf('FILENAME') === 0) {
+                  pattern += isTarget ? fileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : fileName;
+                  i += 8;
+                } else if (rest.indexOf('SUFFIX') === 0) {
+                  const dot = fileName.lastIndexOf('.');
+                  const suf = dot > 0 ? fileName.slice(dot + 1) : '';
+                  pattern += isTarget ? suf.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : suf;
+                  i += 6;
+                } else if (rest.indexOf('DATETIME') === 0) {
+                  i += 8;
+                  let fmt = 'yy-mm-dd';
+                  if (str[i + 1] === '(') {
+                    const close = groupEnd(str, i + 1);
+                    fmt = str.slice(i + 2, close);
+                    i = close;
+                  }
+                  const formatted = todayFormatted(fmt);
+                  pattern += isTarget ? formatted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : formatted;
+                } else if (isTarget && rest.indexOf('REGX(') === 0) {
+                  const close = groupEnd(str, i + 5);
+                  pattern += '(?:' + str.slice(i + 6, close) + ')';
+                  i = close;
+                } else {
+                  pattern += isTarget ? '\\$' : '$';
+                }
+              } else {
+                pattern += isTarget ? ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : ch;
+              }
+            }
+            return pattern;
+          }
+          const rows = [];
+          try {
+            candidates.forEach(function (item) {
+              const re = new RegExp(expandPattern(targetField, item.name, true), 'g');
+              const rep = expandPattern(replaceField, item.name, false);
+              const nextName = item.name.replace(re, function (m) { return m ? rep : ''; });
+              if (nextName !== item.name) {
+                rows.push({ main: item.name, detail: '→ ' + nextName });
+              }
+            });
+          } catch (e) {
+            renderRows([]);
+            paletteStatus.textContent = '正则表达式有误';
+            return;
+          }
+          renderRows(rows);
+          paletteStatus.textContent = rows.length ? '预览重命名 ' + rows.length + ' 个文件，实际面板中按回车执行' : '没有可改名的匹配文件';
+          return;
+        }
+
+        if (trimmed.indexOf('/') === 0) {
+          paletteGlyph.textContent = '⌕';
+          if (trimmed === '/') {
+            renderRows([]);
+            paletteStatus.textContent = '/<名称>[/g | d:N][/f | d]，名称支持通配 * 与 $REGX(正则)';
+            return;
+          }
+          const res = matchSearch(trimmed);
+          if (res.error) {
+            renderRows([]);
+            paletteStatus.textContent = res.error;
+            return;
+          }
+          const rows = res.items.map(function (item, index) {
+            return {
+              main: item.name,
+              detail: item.dir + (item.isDir ? ' · 文件夹' : ''),
+              active: index === 0
+            };
+          });
+          renderRows(rows);
+          paletteStatus.textContent = rows.length ? '匹配到 ' + rows.length + ' 个示例条目（面板实际最多展示 50 条）' : '没有找到匹配的项目';
+          return;
+        }
+
+        if (trimmed.indexOf('>>') === 0) {
+          paletteGlyph.textContent = '→';
+          const target = trimmed.slice(2).trim();
+          if (!target) {
+            renderRows([]);
+            paletteStatus.textContent = '支持绝对路径、~、相对路径、引号、file://、终端转义与 ZIP 包内路径';
+            return;
+          }
+          renderRows([{ main: target, detail: '前往目标位置', active: true }]);
+          paletteStatus.textContent = '按回车直接打开目录或定位到文件';
+          return;
+        }
+
+        paletteGlyph.textContent = '⌘';
+        renderRows([]);
+        paletteStatus.textContent = '指令格式：>> <路径>  ·  /<名称>[/g | d:N][/f | d]  ·  %s/<路径>/<目标>/<替换>';
+      }
+
+      cmdTabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          cmdTabs.forEach(function (btn) {
+            btn.setAttribute('aria-selected', btn === tab ? 'true' : 'false');
+          });
+          paletteInput.value = tab.getAttribute('data-cmd') || '';
+          updatePalette();
+        });
+      });
+
+      paletteInput.addEventListener('input', updatePalette);
+      paletteInput.addEventListener('scroll', function () {
+        paletteHighlight.scrollLeft = paletteInput.scrollLeft;
+      });
+      updatePalette();
+    })();
+  </script>
+</body>
+</html>

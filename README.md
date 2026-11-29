@@ -157,8 +157,8 @@ BitXplorer/
 ├── generate_icon.swift            # 用代码生成 App 图标
 ├── generate_dmg_background.swift  # 生成 dmg 安装窗口背景（打包时自动调用）
 ├── scripts/zip_check/             # ZIP / 压缩解压 / 路径解析自检
-├── docs/                          # GitHub Pages 文档站点
-│   ├── index.md                   # 文档首页
+├── docs/                          # 官网与 GitHub Pages 文档站点
+│   ├── index.html                 # 官网首页
 │   ├── commands.md                # 命令面板与快捷键手册
 │   └── development-guide.md       # 开发流程
 └── Sources/BitXplore/

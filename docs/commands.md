@@ -2,7 +2,7 @@
 
 本文档介绍 BitXplore 命令面板（Command Palette）、右键「神奇重命名…」以及配套键盘 / Vim 快捷键的完整语法、边界行为与实用示例。
 
-> 如需返回文档首页或查看开发与打包流程，请见 [文档首页](index.md) 和 [开发流程指南](development-guide.md)。
+> 如需返回官网首页或查看开发与打包流程，请见 [官网首页](./) 和 [开发流程指南](development-guide.md)。
 
 ## 目录
 
