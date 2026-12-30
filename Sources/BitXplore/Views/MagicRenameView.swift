@@ -12,14 +12,18 @@ struct MagicRenameView: View {
     @State private var now = Date.now
     private enum FocusField { case target, replacement }
     @State private var focusedField: FocusField? = .target
+    /// 预览结果在后台防抖计算，不再放进 body（每键对全部文件同步跑正则 + stat）
+    @State private var changes: [TextReplace.Change] = []
+    @State private var parseMessage: String?
+    @State private var previewing = false
+    @State private var applying = false
 
-    private var parsed: Result<TextReplace, TextReplace.ParseError> {
-        TextReplace.parse(target: target, replacement: replacement)
+    private struct PreviewKey: Hashable {
+        let target: String
+        let replacement: String
     }
 
     var body: some View {
-        // 所选文件数量有限，直接在渲染时同步算预览
-        let changes = (try? parsed.get())?.rename(urls, now: now, write: false) ?? []
         let ready = changes.count { $0.problem == nil }
 
         VStack(alignment: .leading, spacing: 12) {
@@ -42,8 +46,8 @@ struct MagicRenameView: View {
                 }
             }
 
-            if case .failure(.invalid(let message)) = parsed, !target.isEmpty {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
+            if let parseMessage, !target.isEmpty {
+                Label(parseMessage, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.secondary)
             }
 
@@ -68,7 +72,7 @@ struct MagicRenameView: View {
             .frame(height: 200)
             .overlay {
                 if changes.isEmpty {
-                    Text(target.isEmpty ? "输入要查找的文字" : "所选文件名中没有要替换的文字")
+                    Text(target.isEmpty ? "输入要查找的文字" : previewing ? "正在计算预览…" : "所选文件名中没有要替换的文字")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -84,11 +88,34 @@ struct MagicRenameView: View {
                     .keyboardShortcut(.cancelAction)
                 Button("重命名") { apply() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(ready == 0)
+                    .disabled(ready == 0 || applying)
             }
         }
         .padding(20)
         .frame(width: 540)
+        .task(id: PreviewKey(target: target, replacement: replacement)) { await updatePreview() }
+    }
+
+    /// 防抖 150ms 后在后台算预览（正则编译一次 + 每个文件 stat）
+    private func updatePreview() async {
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled else { return }
+        previewing = true
+        let target = target, replacement = replacement, now = now, urls = urls
+        let result = await Task.detached(priority: .userInitiated) { () -> (changes: [TextReplace.Change], message: String?) in
+            switch TextReplace.parse(target: target, replacement: replacement) {
+            case .failure(.incomplete):
+                return ([], nil)
+            case .failure(let error):
+                return ([], error.message)
+            case .success(let op):
+                return (op.rename(urls, now: now, write: false), nil)
+            }
+        }.value
+        guard !Task.isCancelled else { return }
+        changes = result.changes
+        parseMessage = result.message
+        previewing = false
     }
 
     /// 带高亮的输入框，套一层圆角描边看起来像普通文本框；回车执行改名，Tab 切到另一个框
@@ -117,14 +144,24 @@ struct MagicRenameView: View {
     }
 
     private func apply() {
-        guard let op = try? parsed.get(), op.rename(urls, now: now, write: false).contains(where: { $0.problem == nil }) else {
+        guard !applying, changes.contains(where: { $0.problem == nil }) else {
             NSSound.beep()
             return
         }
-        let done = op.rename(urls, now: now, write: true)
-        // 预览后才出现的重名 / 改名失败：已跳过，提示一声
-        if done.contains(where: { $0.problem != nil }) { NSSound.beep() }
-        dismiss()
-        onDone(done.filter { $0.problem == nil }.map { $0.url.deletingLastPathComponent().appendingPathComponent($0.newName) })
+        let target = target, replacement = replacement, now = now, urls = urls
+        guard case .success(let op) = TextReplace.parse(target: target, replacement: replacement) else {
+            NSSound.beep()
+            return
+        }
+        applying = true
+        Task {
+            // 改名（含重名校验与 moveItem）同样放后台，避免大文件数时卡住主线程
+            let done = await Task.detached(priority: .userInitiated) { op.rename(urls, now: now, write: true) }.value
+            applying = false
+            // 预览后才出现的重名 / 改名失败：已跳过，提示一声
+            if done.contains(where: { $0.problem != nil }) { NSSound.beep() }
+            dismiss()
+            onDone(done.filter { $0.problem == nil }.map { $0.url.deletingLastPathComponent().appendingPathComponent($0.newName) })
+        }
     }
 }

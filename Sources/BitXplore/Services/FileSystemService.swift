@@ -18,8 +18,10 @@ final class FileSystemService: Sendable {
         if raw.hasPrefix("file://"), let url = URL(string: raw), url.isFileURL {
             candidates.append(url)
         } else {
-            // 先按原样，再试去掉反斜杠转义（"My\ File" → "My File"）
-            for text in [raw, raw.replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression)] {
+            // 先按原样，再试去掉反斜杠转义（"My\ File" → "My File"）；无反斜杠时不做这一步
+            var texts = [raw]
+            if raw.contains("\\") { texts.append(unescapeBackslashes(raw)) }
+            for text in texts {
                 let expanded = (text as NSString).expandingTildeInPath
                 candidates.append(expanded.hasPrefix("/")
                     ? URL(fileURLWithPath: expanded)
@@ -31,18 +33,33 @@ final class FileSystemService: Sendable {
         }
     }
 
+    /// 去掉终端风格的反斜杠转义（"My\ File" → "My File"）；末尾孤立的反斜杠原样保留
+    private static func unescapeBackslashes(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        var escaping = false
+        for ch in s {
+            if escaping {
+                out.append(ch)
+                escaping = false
+            } else if ch == "\\" {
+                escaping = true
+            } else {
+                out.append(ch)
+            }
+        }
+        if escaping { out.append("\\") }
+        return out
+    }
+
     /// 读取指定路径下的文件列表（同步、可重入，调用方负责放后台线程）
+    /// 排序由视图按用户选择的列统一完成（并缓存），这里保留目录原始顺序避免重复的 ICU 全量排序
     func listDirectory(at url: URL, showHidden: Bool = false) throws -> [FileItem] {
-        let items: [FileItem]
+        if Task.isCancelled { throw CancellationError() }
         if let (zip, inner) = ZipArchive.split(url) {
-            items = try ZipArchive.list(zip: zip, inner: inner, showHidden: showHidden)
-        } else {
-            items = try listRealDirectory(at: url, showHidden: showHidden)
+            return try ZipArchive.list(zip: zip, inner: inner, showHidden: showHidden)
         }
-        return items.sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
+        return try listRealDirectory(at: url, showHidden: showHidden)
     }
 
     private func listRealDirectory(at url: URL, showHidden: Bool) throws -> [FileItem] {
@@ -56,19 +73,25 @@ final class FileSystemService: Sendable {
             ? [.skipsSubdirectoryDescendants]
             : [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
 
-        return try FileManager.default.contentsOfDirectory(
+        let urls = try FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: keys,
             options: options
         )
-        .filter { showHidden || !$0.lastPathComponent.hasPrefix(".") }
-        .map { FileItem(url: $0) }
+        // 后台列举被取消（快速连续导航）时尽快退出，不再逐项读取资源值
+        var items: [FileItem] = []
+        items.reserveCapacity(urls.count)
+        for (index, url) in urls.enumerated() {
+            if index % 64 == 0, Task.isCancelled { throw CancellationError() }
+            items.append(FileItem(url: url))
+        }
+        return items
     }
 
     /// 将文件移动到废纸篓（先弹窗确认），返回失败的个数
     @MainActor
     @discardableResult
-    func moveToTrash(_ urls: [URL]) -> Int {
+    func moveToTrash(_ urls: [URL]) async -> Int {
         guard !urls.isEmpty else { return 0 }
 
         let alert = NSAlert()
@@ -82,15 +105,18 @@ final class FileSystemService: Sendable {
         alert.buttons[1].keyEquivalent = "\u{1b}" // Esc
         guard alert.runModal() == .alertFirstButtonReturn else { return 0 }
 
-        var failures = 0
-        for url in urls {
-            do {
-                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
-            } catch {
-                failures += 1
-                print("移到废纸篓失败 \(url.lastPathComponent): \(error)")
+        let failures = await Task.detached(priority: .userInitiated) {
+            var failures = 0
+            for url in urls {
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                } catch {
+                    failures += 1
+                    print("移到废纸篓失败 \(url.lastPathComponent): \(error)")
+                }
             }
-        }
+            return failures
+        }.value
         if failures > 0 {
             let failAlert = NSAlert()
             failAlert.messageText = "\(failures) 个项目无法移到废纸篓"
@@ -106,7 +132,7 @@ final class FileSystemService: Sendable {
     }
 
     /// 磁盘上可直接访问的 URL：zip 包内文件先解出到临时目录，其余原样返回
-    /// ponytail: 调用方在主线程同步解压，包内单个大文件会短暂卡顿；需要时挪到后台并显示进度
+    /// 调用方在后台线程调用（视图侧已包在 Task.detached 中）
     func materialize(_ url: URL) throws -> URL {
         guard let (zip, inner) = ZipArchive.split(url), !inner.isEmpty else { return url }
         return try ZipArchive.extract(zip: zip, inner: inner)
@@ -114,9 +140,10 @@ final class FileSystemService: Sendable {
 
     /// 用默认应用打开文件；zip 包内文件先解出到临时目录再打开
     @MainActor
-    func openFile(_ url: URL) {
+    func openFile(_ url: URL) async {
         do {
-            NSWorkspace.shared.open(try materialize(url))
+            let target = try await Task.detached(priority: .userInitiated) { [self] in try materialize(url) }.value
+            NSWorkspace.shared.open(target)
         } catch {
             let alert = NSAlert()
             alert.messageText = "无法打开「\(url.lastPathComponent)」"
@@ -131,12 +158,27 @@ final class FileSystemService: Sendable {
     /// macOS 13 起的 standardShareMenuItem 只弹出 popover、不提供悬停子菜单，这里沿用 sharingServices(forItems:)
     @MainActor
     func sharingServices(for urls: [URL]) -> [NSSharingService] {
-        NSSharingService.sharingServices(forItems: urls)
+        let key = urls.map(\.path).joined(separator: "\0") as NSString
+        if let cached = Self.sharingServicesCache.object(forKey: key) as? [NSSharingService] {
+            return cached
+        }
+        let services = NSSharingService.sharingServices(forItems: urls)
+        if !services.isEmpty { Self.sharingServicesCache.setObject(services as NSArray, forKey: key) }
+        return services
     }
 
+    /// 会话级缓存：共享服务扩展列表在一次运行中基本不变，右键菜单每次构建无需重新枚举
+    private nonisolated(unsafe) static let sharingServicesCache: NSCache<NSString, NSArray> = {
+        let cache = NSCache<NSString, NSArray>()
+        cache.countLimit = 16
+        return cache
+    }()
+
     @MainActor
-    func perform(_ service: NSSharingService, with urls: [URL]) {
-        let files = urls.compactMap { try? materialize($0) }
+    func perform(_ service: NSSharingService, with urls: [URL]) async {
+        let files = await Task.detached(priority: .userInitiated) { [self] in
+            urls.compactMap { try? materialize($0) }
+        }.value
         guard !files.isEmpty else { NSSound.beep(); return }
         service.perform(withItems: files)
     }
@@ -152,19 +194,34 @@ final class FileSystemService: Sendable {
 
     /// 能打开该文件的 App，默认 App 排第一；zip 包内条目不在磁盘上，按扩展名类型查询
     func applications(toOpen url: URL) -> [URL] {
-        let ws = NSWorkspace.shared
         let onDisk = FileManager.default.fileExists(atPath: url.path)
+        // 按 (路径, 是否在磁盘) 缓存：zip 包内条目与同名磁盘文件的结果不同
+        let key = "\(onDisk ? "d" : "z"):\(url.path)" as NSString
+        if let cached = Self.applicationsCache.object(forKey: key) as? [URL] {
+            return cached
+        }
+        let ws = NSWorkspace.shared
         let type = UTType(filenameExtension: url.pathExtension) ?? .data
         let all = onDisk ? ws.urlsForApplications(toOpen: url) : ws.urlsForApplications(toOpen: type)
         let preferred = onDisk ? ws.urlForApplication(toOpen: url) : ws.urlForApplication(toOpen: type)
-        guard let preferred else { return all }
-        return [preferred] + all.filter { $0 != preferred }
+        let result: [URL] = preferred.map { first in [first] + all.filter { $0 != first } } ?? all
+        if !result.isEmpty { Self.applicationsCache.setObject(result as NSArray, forKey: key) }
+        return result
     }
 
+    /// 打开方式结果缓存（会话级）：新装 App 后重启生效，避免每次右键都做两次 LaunchServices 查询
+    private nonisolated(unsafe) static let applicationsCache: NSCache<NSString, NSArray> = {
+        let cache = NSCache<NSString, NSArray>()
+        cache.countLimit = 64
+        return cache
+    }()
+
     @MainActor
-    func open(_ urls: [URL], with app: URL) {
-        let files = urls.compactMap { try? materialize($0) }
-        NSWorkspace.shared.open(files, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    func open(_ urls: [URL], with app: URL) async {
+        let files = await Task.detached(priority: .userInitiated) { [self] in
+            urls.compactMap { try? materialize($0) }
+        }.value
+        try? await NSWorkspace.shared.open(files, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
     }
 
     /// 常见终端。多数终端支持「用它打开文件夹」即在该目录开新窗口；
@@ -179,9 +236,13 @@ final class FileSystemService: Sendable {
         ("com.github.wez.wezterm", { ["start", "--cwd", $0] }),
     ]
 
-    /// 本机已安装的终端 App
+    /// 本机已安装的终端 App（机器级常量：首次查询后缓存一次，安装新终端后重启生效）
     func installedTerminals() -> [URL] {
-        Self.terminals.compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.bundleID) }
+        Self.cachedTerminals
+    }
+
+    private static let cachedTerminals: [URL] = terminals.compactMap {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.bundleID)
     }
 
     @MainActor
@@ -278,7 +339,7 @@ final class FileSystemService: Sendable {
     /// 返回 true 表示剪切有实际执行（调用方应清空剪贴板）；全部被跳过/取消/失败时返回 false
     @MainActor
     @discardableResult
-    func pasteItems(_ urls: [URL], to destination: URL, isCut: Bool) -> Bool {
+    func pasteItems(_ urls: [URL], to destination: URL, isCut: Bool) async -> Bool {
         let conflictNames = urls.compactMap { url -> String? in
             let dest = destination.appendingPathComponent(url.lastPathComponent)
             return FileManager.default.fileExists(atPath: dest.path) ? url.lastPathComponent : nil
@@ -320,63 +381,71 @@ final class FileSystemService: Sendable {
             }
         }
 
-        var executedAny = false
-        for url in urls {
-            let name = url.lastPathComponent
-            if skipNames.contains(name) { continue }
-            // 剪切到原目录：无意义，跳过
-            if isCut && url.deletingLastPathComponent().standardizedFileURL == destination.standardizedFileURL { continue }
-            // 目标目录在源目录内部（含相同）：复制/移动目录进自身会无限递归，跳过
-            let srcPath = url.standardizedFileURL.path
+        // 文件 I/O 放到后台，避免大文件/大目录复制时卡住主线程
+        let replace = replaceNames, skip = skipNames, rename = renameConflicts
+        let executedAny = await Task.detached(priority: .userInitiated) { [self] in
             let destPath = destination.standardizedFileURL.path
-            if destPath == srcPath || destPath.hasPrefix(srcPath + "/") { continue }
+            var executedAny = false
+            for url in urls {
+                let name = url.lastPathComponent
+                if skip.contains(name) { continue }
+                // 剪切到原目录：无意义，跳过
+                if isCut && url.deletingLastPathComponent().standardizedFileURL.path == destPath { continue }
+                // 目标目录在源目录内部（含相同）：复制/移动目录进自身会无限递归，跳过
+                let srcPath = url.standardizedFileURL.path
+                if destPath == srcPath || destPath.hasPrefix(srcPath + "/") { continue }
 
-            var dest = destination.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: dest.path) {
-                if replaceNames.contains(name) {
-                    try? FileManager.default.removeItem(at: dest)
-                } else if renameConflicts {
-                    dest = nextAvailableName(for: url, in: destination)
-                } else {
-                    continue
+                var dest = destination.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    if replace.contains(name) {
+                        try? FileManager.default.removeItem(at: dest)
+                    } else if rename {
+                        dest = nextAvailableName(for: url, in: destination)
+                    } else {
+                        continue
+                    }
+                }
+                do {
+                    if isCut {
+                        try FileManager.default.moveItem(at: url, to: dest)
+                    } else {
+                        try FileManager.default.copyItem(at: url, to: dest)
+                    }
+                    executedAny = true
+                } catch {
+                    print("粘贴失败 \(name): \(error)")
                 }
             }
-            do {
-                if isCut {
-                    try FileManager.default.moveItem(at: url, to: dest)
-                } else {
-                    try FileManager.default.copyItem(at: url, to: dest)
-                }
-                executedAny = true
-            } catch {
-                print("粘贴失败 \(name): \(error)")
-            }
-        }
+            return executedAny
+        }.value
         return isCut && executedAny
     }
 
     /// 拖放落下。目标在 zip 内（或就是 zip 文件）则加入压缩包；
     /// 否则沿用 Finder 语义：同一卷移动，跨卷或按住 ⌥ 复制
     @MainActor
-    func dropItems(_ urls: [URL], to destination: URL) {
+    func dropItems(_ urls: [URL], to destination: URL) async {
         let urls = urls.filter { $0.standardizedFileURL != destination.standardizedFileURL }
         guard !urls.isEmpty else { return }
         if let (zip, inner) = ZipArchive.split(destination) {
-            addToZip(urls, zip: zip, inner: inner)
+            await addToZip(urls, zip: zip, inner: inner)
             return
         }
-        func volume(_ url: URL) -> AnyHashable? {
-            (try? url.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? AnyHashable
-        }
+        let optionHeld = NSEvent.modifierFlags.contains(.option)
         // ponytail: 混合来源时只要有一个跨卷就全部复制；需要时按条目分别决定
-        let destVolume = volume(destination)
-        let copy = NSEvent.modifierFlags.contains(.option) || urls.contains { volume($0) != destVolume }
-        pasteItems(urls, to: destination, isCut: !copy)
+        let copy = await Task.detached(priority: .userInitiated) {
+            func volume(_ url: URL) -> AnyHashable? {
+                (try? url.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? AnyHashable
+            }
+            let destVolume = volume(destination)
+            return optionHeld || urls.contains { volume($0) != destVolume }
+        }.value
+        await pasteItems(urls, to: destination, isCut: !copy)
     }
 
     /// 加入压缩包：同名条目先确认替换
     @MainActor
-    private func addToZip(_ urls: [URL], zip: URL, inner: String) {
+    private func addToZip(_ urls: [URL], zip: URL, inner: String) async {
         let existing = Set(((try? ZipArchive.list(zip: zip, inner: inner, showHidden: true)) ?? []).map(\.name))
         let conflicts = urls.map(\.lastPathComponent).filter(existing.contains)
         if !conflicts.isEmpty {
@@ -387,9 +456,11 @@ final class FileSystemService: Sendable {
             alert.addButton(withTitle: "取消")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
-        // ponytail: 主线程同步执行 zip，大文件加入时会短暂卡顿；需要时挪到后台并显示进度
+        // zip 拷贝 + 外部进程等待放后台，避免大文件加入时卡住主线程
         do {
-            try ZipArchive.add(urls, to: zip, inner: inner)
+            try await Task.detached(priority: .userInitiated) {
+                try ZipArchive.add(urls, to: zip, inner: inner)
+            }.value
         } catch {
             let alert = NSAlert()
             alert.messageText = "无法加入「\(zip.lastPathComponent)」"

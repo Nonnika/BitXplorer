@@ -53,4 +53,40 @@ check(pane.tableGeneration != gen4, "搜索过滤后可见条目数减少时应�
 let otherPane = Pane()
 check(otherPane.tableGeneration != pane.tableGeneration, "不同 Pane 实例的 tableGeneration 应互不相同")
 
+// 7. displayedFiles：初始为空；setFiles 后与 files 一致
+var sp = Pane()
+check(sp.displayedFiles.isEmpty, "初始 displayedFiles 应为空")
+sp.setFiles([
+    makeItem(dirB, "match-a.txt"),
+    makeItem(dirB, "other.txt"),
+], for: dirB)
+check(sp.displayedFiles == sp.files, "setFiles 后 displayedFiles 应等于 files")
+
+// 8. 搜索过滤：searchText 变化立即刷新 displayedFiles
+sp.searchText = "match"
+check(sp.displayedFiles.count == 1 && sp.displayedFiles.first?.name == "match-a.txt",
+      "搜索过滤后应只显示 match 条目")
+
+// 9. 搜索状态下：可见条目数增加不重建，减少重建
+let sgen0 = sp.tableGeneration
+sp.setFiles([
+    makeItem(dirB, "match-a.txt"),
+    makeItem(dirB, "match-b.txt"),
+    makeItem(dirB, "other.txt"),
+], for: dirB)
+check(sp.displayedFiles.count == 2, "过滤后可见条目数应增加为 2")
+check(sp.tableGeneration == sgen0, "可见条目数增加时不应重建")
+sp.setFiles([
+    makeItem(dirB, "match-a.txt"),
+    makeItem(dirB, "other.txt"),
+], for: dirB)
+check(sp.displayedFiles.count == 1, "过滤后可见条目数应减少为 1")
+check(sp.tableGeneration != sgen0, "可见条目数减少时应重建")
+
+// 10. 清空搜索词：displayedFiles 恢复为 files，且（可见条目变多）不触发额外重建
+let sgen1 = sp.tableGeneration
+sp.searchText = ""
+check(sp.displayedFiles == sp.files, "清空搜索后 displayedFiles 应等于 files")
+check(sp.tableGeneration == sgen1, "清空搜索使可见条目增加时不应重建")
+
 print("pane_check: all checks passed")

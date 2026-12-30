@@ -11,10 +11,32 @@ enum ZipArchive {
         let compressedSize: Int
         let size: Int
         let localHeaderOffset: Int
-        let date: Date?
+        let dosTime: Int
+        let dosDate: Int
+
+        /// 惰性转换：中央目录解析时不再为每个条目（包括未展示的）构造 Date
+        var date: Date? { ZipArchive.dosDate(time: dosTime, date: dosDate) }
     }
 
     enum ZipError: Error, Equatable { case malformed, encrypted, unsupportedMethod(Int), writeFailed(Int32) }
+
+    /// 中央目录解析结果缓存：按 (zip 路径, mtime, size) 失效
+    private final class EntriesBox: NSObject {
+        let entries: [Entry]
+        init(_ entries: [Entry]) { self.entries = entries }
+    }
+    // NSCache 本身线程安全；Swift 6 并发检查需要显式声明
+    private nonisolated(unsafe) static let entriesCache: NSCache<NSString, EntriesBox> = {
+        let cache = NSCache<NSString, EntriesBox>()
+        cache.countLimit = 32
+        return cache
+    }()
+    /// 已解出到临时目录的文件/目录：按 (zip 路径, mtime, size, inner) 复用
+    private nonisolated(unsafe) static let extractCache: NSCache<NSString, NSURL> = {
+        let cache = NSCache<NSString, NSURL>()
+        cache.countLimit = 128
+        return cache
+    }()
 
     static func isZip(_ url: URL) -> Bool { url.pathExtension.lowercased() == "zip" }
 
@@ -54,8 +76,15 @@ enum ZipArchive {
         return Array(children.values)
     }
 
-    /// 解出包内文件或整个目录到新的临时目录，返回其 URL
+    /// 解出包内文件或整个目录到临时目录，返回其 URL（同一 zip 版本与条目的结果会复用）
     static func extract(zip: URL, inner: String) throws -> URL {
+        let key = fingerprint(of: zip).map { "\(zip.path)|\($0)|\(inner)" as NSString }
+        if let key, let hit = extractCache.object(forKey: key) {
+            let url = hit as URL
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+            extractCache.removeObject(forKey: key)
+        }
+
         let all = try entries(of: zip)
         let handle = try FileHandle(forReadingFrom: zip)
         defer { try? handle.close() }
@@ -66,7 +95,9 @@ enum ZipArchive {
         let dest = dir.appendingPathComponent((inner as NSString).lastPathComponent)
 
         if let entry = all.first(where: { $0.name == inner }) {
-            try contents(of: entry, handle: handle).write(to: dest)
+            try writeContents(of: entry, handle: handle, to: dest)
+            if let key { extractCache.setObject(dest as NSURL, forKey: key) }
+            pruneExtracted(keeping: dir)
             return dest
         }
 
@@ -84,10 +115,31 @@ enum ZipArchive {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
             } else {
                 try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try contents(of: entry, handle: handle).write(to: target)
+                try writeContents(of: entry, handle: handle, to: target)
             }
         }
+        if let key { extractCache.setObject(dest as NSURL, forKey: key) }
+        pruneExtracted(keeping: dir)
         return dest
+    }
+
+    /// zip 文件身份指纹（mtime + size）：文件被改写后缓存自动失效
+    private static func fingerprint(of zip: URL) -> String? {
+        guard let values = try? zip.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+              let date = values.contentModificationDate, let size = values.fileSize else { return nil }
+        return "\(Int(date.timeIntervalSince1970 * 1_000_000_000)):\(size)"
+    }
+
+    /// 机会性清理 24 小时前的临时解出目录，避免 BitXplore-zip 无限增长
+    private static func pruneExtracted(keeping current: URL) {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("BitXplore-zip", isDirectory: true)
+        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey]) else { return }
+        let cutoff = Date(timeIntervalSinceNow: -24 * 3600)
+        for dir in dirs where dir.path != current.path {
+            let created = (try? dir.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+            if let created, created < cutoff { try? fm.removeItem(at: dir) }
+        }
     }
 
     /// 把磁盘上的文件/文件夹加入压缩包的 inner 目录（同名条目被替换）。
@@ -113,43 +165,120 @@ enum ZipArchive {
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw ZipError.writeFailed(process.terminationStatus) }
+        // zip 被改写：旧的中央目录缓存与已解出结果全部失效
+        entriesCache.removeAllObjects()
+        extractCache.removeAllObjects()
     }
 
-    /// 读取并解压单个条目
-    private static func contents(of entry: Entry, handle: FileHandle) throws -> Data {
+    /// 读取并解压单个条目，流式写到目标文件（不再整块读进内存）
+    private static func writeContents(of entry: Entry, handle: FileHandle, to dest: URL) throws {
         guard entry.flags & 1 == 0 else { throw ZipError.encrypted }
         try handle.seek(toOffset: UInt64(entry.localHeaderOffset))
         let header = try handle.read(upToCount: 30) ?? Data()
         guard try le(header, 0, 4) == 0x04034b50 else { throw ZipError.malformed }
         let dataStart = entry.localHeaderOffset + 30 + (try le(header, 26, 2)) + (try le(header, 28, 2))
         try handle.seek(toOffset: UInt64(dataStart))
-        // ponytail: 整个条目读进内存解压，超大单文件会占同等内存；需要时改为 compression_stream 流式写盘
-        let packed = try handle.read(upToCount: entry.compressedSize) ?? Data()
-        guard packed.count == entry.compressedSize else { throw ZipError.malformed }
+
+        guard FileManager.default.createFile(atPath: dest.path, contents: nil) else {
+            throw ZipError.writeFailed(-1)
+        }
+        let output = try FileHandle(forWritingTo: dest)
+        defer { try? output.close() }
 
         switch entry.method {
         case 0:
-            return packed
-        case 8 where entry.size == 0:  // 空文件：空缓冲区没有 baseAddress，不能交给解压函数
-            return Data()
-        case 8:  // deflate：Compression 的 ZLIB 即原始 DEFLATE
-            guard !packed.isEmpty else { throw ZipError.malformed }
-            var out = Data(count: entry.size)
-            let written = out.withUnsafeMutableBytes { dst in
-                packed.withUnsafeBytes { src in
-                    compression_decode_buffer(dst.baseAddress!, entry.size, src.baseAddress!, packed.count, nil, COMPRESSION_ZLIB)
-                }
-            }
-            guard written == entry.size else { throw ZipError.malformed }
-            return out
+            try copyChunks(from: handle, count: entry.compressedSize, to: output)
+        case 8 where entry.size == 0:  // 空文件
+            break
+        case 8:
+            try inflate(from: handle, compressedSize: entry.compressedSize, expectedSize: entry.size, to: output)
         default:
             throw ZipError.unsupportedMethod(entry.method)
         }
     }
 
+    private static func copyChunks(from input: FileHandle, count: Int, to output: FileHandle) throws {
+        var remaining = count
+        let chunkSize = 64 * 1024
+        while remaining > 0 {
+            guard let chunk = try input.read(upToCount: min(remaining, chunkSize)), !chunk.isEmpty else {
+                throw ZipError.malformed
+            }
+            try output.write(contentsOf: chunk)
+            remaining -= chunk.count
+        }
+    }
+
+    /// deflate：Compression 的 ZLIB 即原始 DEFLATE；用 stream 边解边写盘，内存只占固定块
+    private static func inflate(from input: FileHandle, compressedSize: Int, expectedSize: Int, to output: FileHandle) throws {
+        let chunkSize = 64 * 1024
+        let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        let dummySrc = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { dummyDst.deallocate(); dummySrc.deallocate() }
+        var stream = compression_stream(dst_ptr: dummyDst, dst_size: 0, src_ptr: UnsafePointer(dummySrc), src_size: 0, state: nil)
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw ZipError.malformed
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        let srcBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuffer.deallocate(); srcBuffer.deallocate() }
+
+        var remaining = compressedSize
+        var written = 0
+        func refill() throws {
+            let want = min(remaining, chunkSize)
+            guard want > 0 else { return }
+            guard let data = try input.read(upToCount: want), data.count == want else { throw ZipError.malformed }
+            remaining -= want
+            data.copyBytes(to: srcBuffer, count: want)
+            stream.src_ptr = UnsafePointer(srcBuffer)
+            stream.src_size = want
+        }
+        try refill()
+
+        var finished = false
+        var stalledFinalize = 0
+        while !finished {
+            stream.dst_ptr = dstBuffer
+            stream.dst_size = chunkSize
+            let finalizing = remaining == 0 && stream.src_size == 0
+            let status = compression_stream_process(&stream, finalizing ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
+            let produced = chunkSize - stream.dst_size
+            if produced > 0 {
+                try output.write(contentsOf: Data(bytes: dstBuffer, count: produced))
+                written += produced
+            }
+            switch status {
+            case COMPRESSION_STATUS_END:
+                finished = true
+            case COMPRESSION_STATUS_OK:
+                if stream.src_size == 0 && remaining > 0 {
+                    try refill()
+                    stalledFinalize = 0
+                } else if finalizing && produced == 0 {
+                    stalledFinalize += 1
+                    if stalledFinalize > 2 { throw ZipError.malformed }  // 防损坏数据导致死循环
+                }
+            default:
+                throw ZipError.malformed
+            }
+        }
+        guard written == expectedSize else { throw ZipError.malformed }
+    }
+
     // MARK: - 中央目录解析（输入不可信：所有读取都做越界检查）
 
     static func entries(of zip: URL) throws -> [Entry] {
+        let key = fingerprint(of: zip).map { "\(zip.path)|\($0)" as NSString }
+        if let key, let hit = entriesCache.object(forKey: key) { return hit.entries }
+        let parsed = try parseEntries(of: zip)
+        if let key { entriesCache.setObject(EntriesBox(parsed), forKey: key) }
+        return parsed
+    }
+
+    private static func parseEntries(of zip: URL) throws -> [Entry] {
         let handle = try FileHandle(forReadingFrom: zip)
         defer { try? handle.close() }
         let fileSize = Int(try handle.seekToEnd())
@@ -211,6 +340,8 @@ enum ZipArchive {
                 e += 4 + len
             }
 
+            let dosTime = try le(cd, p + 12, 2)
+            let dosDate = try le(cd, p + 14, 2)
             entries.append(Entry(
                 name: decodeName(nameData, utf8Flag: flags & 0x800 != 0),
                 method: try le(cd, p + 10, 2),
@@ -218,7 +349,8 @@ enum ZipArchive {
                 compressedSize: compressed,
                 size: size,
                 localHeaderOffset: offset,
-                date: dosDate(time: try le(cd, p + 12, 2), date: try le(cd, p + 14, 2))
+                dosTime: dosTime,
+                dosDate: dosDate
             ))
             p = extraEnd + commentLen
         }

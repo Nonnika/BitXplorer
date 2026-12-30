@@ -5,6 +5,8 @@ import Foundation
 let root = URL(fileURLWithPath: CommandLine.arguments[1])
 func names(_ items: [FileItem]) -> [String] { items.map { $0.name + ($0.isDirectory ? "/" : "") }.sorted() }
 
+var extractedBeforeAdd: [String: URL] = [:]
+
 for zipName in ["deflate.zip", "stored.zip"] {
     let zip = root.appendingPathComponent(zipName)
     guard let (z, inner) = ZipArchive.split(zip) else { fatalError("split failed") }
@@ -27,6 +29,11 @@ for zipName in ["deflate.zip", "stored.zip"] {
     let got = try Data(contentsOf: extracted)
     assert(got == expected, "\(zipName) extract mismatch")
     assert(deep[0].size == Int64(expected.count), "size")
+
+    // 同一 zip + 同一条目连续 extract 命中缓存，返回同一 URL
+    let extractedAgain = try ZipArchive.extract(zip: zip, inner: "中文目录/深层/b.txt")
+    assert(extractedAgain == extracted, "\(zipName) 重复 extract 应命中缓存返回同一 URL")
+    extractedBeforeAdd[zipName] = extracted
 }
 
 // 解出整个目录（含 -9 压缩下的空文件）
@@ -46,8 +53,11 @@ try ZipArchive.add([addSrc.appendingPathComponent("-new.txt"), addSrc.appendingP
                    to: deflate, inner: "中文目录/深层")
 let afterAdd = try ZipArchive.list(zip: deflate, inner: "中文目录/深层", showHidden: false)
 assert(names(afterAdd) == ["-new.txt", "b.txt"], "add: \(names(afterAdd))")
-let replaced = try String(contentsOf: ZipArchive.extract(zip: deflate, inner: "中文目录/深层/b.txt"), encoding: .utf8)
+let replacedURL = try ZipArchive.extract(zip: deflate, inner: "中文目录/深层/b.txt")
+let replaced = try String(contentsOf: replacedURL, encoding: .utf8)
 assert(replaced == "replaced", "replace: \(replaced)")
+// zip 被改写后缓存失效，解出的是新文件（URL 不同于改写前）
+assert(replacedURL != extractedBeforeAdd["deflate.zip"], "add 后 extract 应返回新解出的 URL")
 
 // zip slip：../ 条目不得写出目标目录
 let slip = try ZipArchive.extract(zip: root.appendingPathComponent("slip.zip"), inner: "ok")

@@ -69,10 +69,8 @@ struct BitXploreApp: App {
         }
     }
 
-    private var active: Pane {
-        get { panes[activePane] }
-        nonmutating set { panes[activePane] = newValue }
-    }
+    /// 活动栏的模型引用（@Observable class：读写都直接作用于该实例，不再经数组整体写回）
+    private var active: Pane { panes[activePane] }
 
     private func toggleDualPane() {
         if isDualPane {
@@ -87,8 +85,9 @@ struct BitXploreApp: App {
     }
 
     /// ⌘W：关闭活动栏，剩下的一栏归位到 panes[0]
+    /// （Pane 是引用类型：用 swapAt 而不是赋值，避免两个索引指向同一个实例）
     private func closeActivePane() {
-        if activePane == 0 { panes[0] = panes[1] }
+        if activePane == 0 { panes.swapAt(0, 1) }
         isDualPane = false
         activePane = 0
     }
@@ -96,12 +95,18 @@ struct BitXploreApp: App {
     /// 粘贴：剪切则移动（执行后清空），复制则保留（可多次粘贴）；取消时保留剪贴板
     private func paste() {
         guard !clipboardURLs.isEmpty else { return }
-        let executed = fsService.pasteItems(clipboardURLs, to: active.currentURL, isCut: clipboardIsCut)
-        if clipboardIsCut && executed {
-            clipboardURLs = []
-            clipboardIsCut = false
+        let urls = clipboardURLs
+        let isCut = clipboardIsCut
+        let destination = active.currentURL
+        let service = fsService
+        Task {
+            let executed = await service.pasteItems(urls, to: destination, isCut: isCut)
+            if isCut && executed {
+                clipboardURLs = []
+                clipboardIsCut = false
+            }
+            refreshTick += 1
         }
-        refreshTick += 1
     }
 
     private func setAppIcon() {
@@ -249,9 +254,17 @@ struct BitXploreApp: App {
 
             CommandGroup(after: .pasteboard) {
                 Button("复制") {
-                    // zip 包内条目先解出，粘贴时才有真实文件可拷
-                    clipboardURLs = active.selectedURLs.compactMap { try? fsService.materialize($0) }
-                    clipboardIsCut = false
+                    // zip 包内条目先在后台解出，粘贴时才有真实文件可拷
+                    let selection = active.selectedURLs
+                    let service = fsService
+                    Task {
+                        let urls = await Task.detached(priority: .userInitiated) {
+                            selection.compactMap { try? service.materialize($0) }
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        clipboardURLs = urls
+                        clipboardIsCut = false
+                    }
                 }
                 .keyboardShortcut("c", modifiers: .command)
                 .disabled(active.selectedURLs.isEmpty)
@@ -278,8 +291,12 @@ struct BitXploreApp: App {
                 .disabled(active.selectedURLs.count != 1)
 
                 Button("移到废纸篓") {
-                    fsService.moveToTrash(Array(active.selectedURLs))
-                    refreshTick += 1
+                    let urls = Array(active.selectedURLs)
+                    let service = fsService
+                    Task {
+                        await service.moveToTrash(urls)
+                        refreshTick += 1
+                    }
                 }
                 .keyboardShortcut(.delete, modifiers: .command)
                 .disabled(active.selectedURLs.isEmpty || ZipArchive.split(active.currentURL) != nil)

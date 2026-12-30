@@ -12,6 +12,8 @@ struct SidebarTreeView: View {
     @State private var selection: TreeNode.ID?
     /// 正在更改图标的快速访问条目（路径）
     @State private var iconEditingPath: String?
+    /// 快速访问重建代次：旧的异步重建结果不能覆盖新的
+    @State private var favoritesRebuildToken = 0
 
     private var favorites: [SidebarFavorite] { SidebarFavorite.decode(favoritesData) }
     private var allNodes: [TreeNode] { favoriteNodes + roots }
@@ -105,14 +107,27 @@ struct SidebarTreeView: View {
     }
 
     /// 快速访问是扁平列表，不加载子目录；已不存在的文件夹不显示（记录保留，恢复后重新出现）
+    /// 磁盘探测放到后台，避免在 onAppear / favorites 变化时阻塞主线程
     private func rebuildFavorites() {
-        favoriteNodes = favorites
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-            .map { favorite in
-                let url = URL(fileURLWithPath: favorite.path, isDirectory: true)
-                let name = favorite.path == "/" ? "Macintosh HD" : FileManager.default.displayName(atPath: favorite.path)
-                return TreeNode(url: url, name: name, symbolName: favorite.symbol)
+        let list = favorites
+        favoritesRebuildToken += 1
+        let token = favoritesRebuildToken
+        Task {
+            let entries: [(path: String, name: String, symbol: String)] = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                return list.compactMap { favorite in
+                    guard fm.fileExists(atPath: favorite.path) else { return nil }
+                    let name = favorite.path == "/" ? "Macintosh HD" : fm.displayName(atPath: favorite.path)
+                    return (favorite.path, name, favorite.symbol)
+                }
+            }.value
+            guard !Task.isCancelled, token == favoritesRebuildToken else { return }
+            favoriteNodes = entries.map { entry in
+                TreeNode(url: URL(fileURLWithPath: entry.path, isDirectory: true),
+                         name: entry.name, symbolName: entry.symbol)
             }
+            syncSelectionFromCurrentURL()
+        }
     }
 
     private func removeFavorite(_ path: String) {

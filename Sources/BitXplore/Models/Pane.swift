@@ -1,7 +1,11 @@
 import Foundation
+import Observation
 
 /// 单个文件面板的状态（双栏模式下每栏一份）— 含「上一级/下一级」目录层级导航
-struct Pane {
+/// @Observable：每栏独立模型，选中/搜索等高频变化只失效真正读取它的视图，
+/// 不再因为改写 `@State [Pane]` 数组而让整窗（含另一栏）重算
+@Observable
+final class Pane {
     var currentURL = URL(fileURLWithPath: NSHomeDirectory())
     private(set) var files: [FileItem] = []
     /// `files` 实际所属的目录。换目录时 currentURL 立即变，files 要等后台加载完才换
@@ -9,7 +13,12 @@ struct Pane {
     /// 每次换目录或可见行数缩小时换新值，触发 FileListView 重建 Table
     private(set) var tableGeneration = UUID()
     var selectedURLs: Set<URL> = []
-    var searchText = ""
+    var searchText = "" {
+        didSet {
+            guard searchText != oldValue else { return }
+            refreshDisplayed(bumpGenerationOnShrink: true)
+        }
+    }
     var isEditingPath = false
     /// 菜单命令递增，仅作用于当前活动面板
     var newFolderTrigger = 0
@@ -24,19 +33,19 @@ struct Pane {
     var canGoDown: Bool { !downStack.isEmpty }
 
     /// 上一级：返回父目录并记住出发目录
-    mutating func goUp() {
+    func goUp() {
         guard canGoUp else { return }
         downStack.append(currentURL)
         currentURL = currentURL.deletingLastPathComponent()
     }
 
     /// 下一级：回到最近一次「上一级」离开的目录
-    mutating func goDown() {
+    func goDown() {
         if let url = downStack.popLast() { currentURL = url }
     }
 
     /// 打开一个路径：文件夹/zip 直接进入；文件则进入其所在目录并选中它
-    mutating func open(_ url: URL) {
+    func open(_ url: URL) {
         var isDir: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
         if isDir.boolValue || ZipArchive.isZip(url) || (!exists && ZipArchive.split(url) != nil) {
@@ -53,24 +62,33 @@ struct Pane {
     }
 
     /// 其它导航（双击/面包屑/边栏）作废下级栈，与浏览器前进栈同语义
-    mutating func navigate(to url: URL) {
+    func navigate(to url: URL) {
         downStack.removeAll()
         currentURL = url
     }
 
-    var displayedFiles: [FileItem] { displayed(files) }
+    /// 搜索过滤后的文件列表（缓存，随 files / searchText 变化重算一次，避免视图每次 body 重复过滤）
+    private(set) var displayedFiles: [FileItem] = []
 
     private func displayed(_ items: [FileItem]) -> [FileItem] {
         guard !searchText.isEmpty else { return items }
         return items.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
     }
 
+    private func refreshDisplayed(bumpGenerationOnShrink: Bool) {
+        let shown = displayed(files)
+        if bumpGenerationOnShrink && shown.count < displayedFiles.count { tableGeneration = UUID() }
+        displayedFiles = shown
+    }
+
     /// 更新目录列表；换目录或可见条目减少时换新 tableGeneration，迫使 Table 重建
     /// （规避 SwiftUI Table 在数据缩小时的 ForEach.IDGenerator 越界崩溃）
-    mutating func setFiles(_ items: [FileItem], for url: URL) {
-        let shouldRebuild = url != filesURL || displayed(items).count < displayedFiles.count
+    func setFiles(_ items: [FileItem], for url: URL) {
+        let shown = displayed(items)
+        let shouldRebuild = url != filesURL || shown.count < displayedFiles.count
         files = items
         filesURL = url
+        displayedFiles = shown
         if shouldRebuild { tableGeneration = UUID() }
     }
 }

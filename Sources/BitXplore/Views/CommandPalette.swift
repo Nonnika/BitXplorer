@@ -19,23 +19,24 @@ struct CommandPalette: View {
     @State private var changes: [TextReplace.Change] = []
     @State private var replaceIssue: String?
     @State private var replaced = false
+    /// 一次输入解析的全部结果：text 变化时算一次，body 反复求值不再重复 parse / 编译正则
+    @State private var parsed = PaletteInput()
 
     private nonisolated static let maxMatches = 50
 
-    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmed: String { parsed.trimmed }
+    private var targetPath: String? { parsed.targetPath }
+    private var resolved: URL? { parsed.resolved }
+    private var query: Result<FileSearch, FileSearch.ParseError>? { parsed.query }
+    private var replace: Result<TextReplace, TextReplace.ParseError>? { parsed.replace }
+    private var replaceOp: TextReplace? { parsed.replaceOp }
+    private var search: FileSearch? { parsed.search }
     /// `>> <路径>` 提取目标路径（不含前缀 `>>` 与两侧空白）
     nonisolated static func goPath(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix(">>") else { return nil }
         return trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
     }
-    private var targetPath: String? { Self.goPath(from: text) }
-    private var resolved: URL? {
-        guard let path = targetPath, !path.isEmpty else { return nil }
-        return FileSystemService.resolve(path, relativeTo: currentURL)
-    }
-    /// `/` 开头为文件搜索，返回解析结果；否则 nil
-    private var query: Result<FileSearch, FileSearch.ParseError>? { Self.searchQuery(text) }
     nonisolated static func searchQuery(_ text: String) -> Result<FileSearch, FileSearch.ParseError>? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("/") else { return nil }
@@ -54,20 +55,6 @@ struct CommandPalette: View {
             guard let url = FileSystemService.resolve(path, relativeTo: base) else { throw .invalid("找不到「\(command)」") }
             return [url]
         }
-    }
-
-    /// `%s/` 开头为批量改名；只去掉开头空白，替换文本末尾的空格要保留
-    private var replace: Result<TextReplace, TextReplace.ParseError>? {
-        let input = text.drop { $0.isWhitespace }
-        guard input.hasPrefix("%s/") else { return nil }
-        return TextReplace.parse(input.dropFirst(3))
-    }
-    private var replaceOp: TextReplace? { try? replace?.get() }
-
-    /// 可执行的搜索（解析成功且有名称或选项）
-    private var search: FileSearch? {
-        guard case .success(let search)? = query, search != FileSearch(parts: [""]) else { return nil }
-        return search
     }
 
     var body: some View {
@@ -114,8 +101,15 @@ struct CommandPalette: View {
         .onAppear {
             text = initialText
             focused = true
+            parsed = PaletteInput(text: text, base: currentURL)
         }
         .onExitCommand { isPresented = false }
+        .onChange(of: text) {
+            parsed = PaletteInput(text: text, base: currentURL)
+        }
+        .onChange(of: currentURL) {
+            parsed = PaletteInput(text: text, base: currentURL)
+        }
         .task(id: search) { await runSearch() }
         .task(id: replaceOp) { await runPreview() }
     }
@@ -176,7 +170,7 @@ struct CommandPalette: View {
 
     private func resultRow(_ url: URL, isHighlighted: Bool, detail: String? = nil) -> some View {
         HStack(spacing: 8) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+            Image(nsImage: IconCache.icon(path: url.path, fileExtension: url.pathExtension))
                 .resizable()
                 .frame(width: 20, height: 20)
             VStack(alignment: .leading, spacing: 1) {
@@ -373,5 +367,37 @@ struct CommandPalette: View {
         }
         isPresented = false
         onOpen(url)
+    }
+}
+
+/// 命令面板输入的解析结果集合（在 text 变化时一次算好）
+private struct PaletteInput: Equatable {
+    var trimmed = ""
+    var query: Result<FileSearch, FileSearch.ParseError>?
+    var search: FileSearch?
+    var replace: Result<TextReplace, TextReplace.ParseError>?
+    var replaceOp: TextReplace?
+    var targetPath: String?
+    var resolved: URL?
+
+    init() {}
+
+    init(text: String, base: URL) {
+        trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        query = CommandPalette.searchQuery(text)
+        if case .success(let search)? = query, search != FileSearch(parts: [""]) {
+            self.search = search
+        }
+        // `%s/` 开头为批量改名；只去掉开头空白，替换文本末尾的空格要保留
+        let input = text.drop { $0.isWhitespace }
+        if input.hasPrefix("%s/") {
+            let parsedReplace = TextReplace.parse(input.dropFirst(3))
+            replace = parsedReplace
+            replaceOp = try? parsedReplace.get()
+        }
+        targetPath = CommandPalette.goPath(from: text)
+        if let path = targetPath, !path.isEmpty {
+            resolved = FileSystemService.resolve(path, relativeTo: base)
+        }
     }
 }

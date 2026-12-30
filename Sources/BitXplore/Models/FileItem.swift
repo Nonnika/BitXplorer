@@ -11,6 +11,8 @@ struct FileItem: Identifiable, Hashable, Sendable {
     let size: Int64?
     let modificationDate: Date?
     let fileExtension: String
+    /// 预计算的类型描述：排序比较器每次比较都直接读取，不再现场分配字符串
+    let fileTypeDisplay: String
 
     init(url: URL) {
         self.url = url
@@ -22,10 +24,13 @@ struct FileItem: Identifiable, Hashable, Sendable {
             .isDirectoryKey
         ])
 
-        self.isDirectory = resourceValues?.isDirectory ?? url.hasDirectoryPath
+        let isDir = resourceValues?.isDirectory ?? url.hasDirectoryPath
+        let ext = url.pathExtension
+        self.isDirectory = isDir
         self.size = resourceValues?.fileSize.map(Int64.init)
         self.modificationDate = resourceValues?.contentModificationDate
-        self.fileExtension = url.pathExtension
+        self.fileExtension = ext
+        self.fileTypeDisplay = FileItem.typeDisplay(isDirectory: isDir, fileExtension: ext)
     }
 
     /// 不在磁盘上的条目（zip 包内）
@@ -36,6 +41,13 @@ struct FileItem: Identifiable, Hashable, Sendable {
         self.size = size
         self.modificationDate = modificationDate
         self.fileExtension = url.pathExtension
+        self.fileTypeDisplay = FileItem.typeDisplay(isDirectory: isDirectory, fileExtension: url.pathExtension)
+    }
+
+    private static func typeDisplay(isDirectory: Bool, fileExtension: String) -> String {
+        if isDirectory { return "文件夹" }
+        if fileExtension.isEmpty { return "文件" }
+        return fileExtension.uppercased() + " 文件"
     }
 
     @MainActor private static let byteFormatter: ByteCountFormatter = {
@@ -70,12 +82,7 @@ struct FileItem: Identifiable, Hashable, Sendable {
         return Self.dateFormatter.string(from: date)
     }
 
-    /// 文件类型描述
-    var fileTypeDisplay: String {
-        if isDirectory { return "文件夹" }
-        if fileExtension.isEmpty { return "文件" }
-        return fileExtension.uppercased() + " 文件"
-    }
+
 }
 
 /// SwiftUI Table 列排序比较器

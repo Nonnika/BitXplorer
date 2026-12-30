@@ -27,17 +27,40 @@ struct MainContentView: View {
     @State private var showPalette = false
     /// 打开命令面板时预填的内容（`/` 进入文件搜索）
     @State private var paletteSeed = ""
+    /// 搜索框草稿与防抖：停止输入 ~120ms 后才写入 pane.searchText，避免逐键重建 Table
+    @State private var searchDraft = ""
+    @State private var searchSyncTask: Task<Void, Never>?
 
-    private var active: Binding<Pane> { $panes[activePane] }
+    private var searchBinding: Binding<String> {
+        Binding(
+            get: { searchDraft },
+            set: { newValue in
+                searchDraft = newValue
+                searchSyncTask?.cancel()
+                let index = activePane
+                let url = panes[index].currentURL
+                searchSyncTask = Task {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    // 输入防抖期间切栏/换目录：放弃这次落盘（导航会清空搜索）
+                    guard !Task.isCancelled, panes.indices.contains(index), activePane == index,
+                          panes[index].currentURL == url else { return }
+                    if panes[index].searchText != newValue { panes[index].searchText = newValue }
+                }
+            }
+        )
+    }
+
+    /// 活动栏的模型引用（@Observable class：只有真正读取的视图会随其属性变化失效）
+    private var active: Pane { panes[activePane] }
 
     private var currentFolderName: String {
-        let url = active.wrappedValue.currentURL
+        let url = active.currentURL
         return url.path == "/" ? "Macintosh HD" : url.lastPathComponent
     }
 
     private var ancestorURLs: [URL] {
         var result: [URL] = []
-        var url = active.wrappedValue.currentURL.standardizedFileURL
+        var url = active.currentURL.standardizedFileURL
         while url.path != "/" {
             url = url.deletingLastPathComponent()
             result.append(url)
@@ -70,11 +93,11 @@ struct MainContentView: View {
             .coordinateSpace(name: "split")
         }
         .navigationTitle(currentFolderName)
-        .navigationDocument(active.wrappedValue.currentURL)
+        .navigationDocument(active.currentURL)
         .toolbarTitleMenu {
             ForEach(ancestorURLs, id: \.self) { url in
                 Button {
-                    active.wrappedValue.navigate(to: url)
+                    active.navigate(to: url)
                 } label: {
                     Label(
                         url.path == "/" ? "Macintosh HD" : url.lastPathComponent,
@@ -88,25 +111,25 @@ struct MainContentView: View {
             }
 
             Button("前往文件夹…") {
-                active.wrappedValue.isEditingPath = true
+                active.isEditingPath = true
             }
         }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 Button {
-                    active.wrappedValue.goUp()
+                    active.goUp()
                 } label: {
                     Label("上一级目录", systemImage: "chevron.left")
                 }
-                .disabled(!active.wrappedValue.canGoUp)
+                .disabled(!active.canGoUp)
                 .help("上一级目录 (⌘↑)")
 
                 Button {
-                    active.wrappedValue.goDown()
+                    active.goDown()
                 } label: {
                     Label("下一级目录", systemImage: "chevron.right")
                 }
-                .disabled(!active.wrappedValue.canGoDown)
+                .disabled(!active.canGoDown)
                 .help("下一级目录 (⌘↓)")
             }
 
@@ -117,9 +140,25 @@ struct MainContentView: View {
                 .help("新建文件夹 (⌘N)")
             }
         }
-        .searchable(text: active.searchText, placement: .toolbar, prompt: "搜索")
+        .searchable(text: searchBinding, placement: .toolbar, prompt: "搜索")
         .searchFocused($searchFocused)
         .onChange(of: searchFocusTrigger) { searchFocused = true }
+        .onChange(of: activePane) {
+            searchSyncTask?.cancel()
+            searchDraft = active.searchText
+        }
+        // 换目录会清空搜索：作废未落地的防抖任务并清空草稿
+        .onChange(of: active.currentURL) {
+            searchSyncTask?.cancel()
+            searchDraft = ""
+        }
+        // 外部改动 searchText（导航清空、切栏）时同步草稿并作废未落地的防抖任务
+        .onChange(of: active.searchText) { _, newValue in
+            if newValue != searchDraft {
+                searchSyncTask?.cancel()
+                searchDraft = newValue
+            }
+        }
         .overlay(alignment: .top) {
             if showPalette {
                 ZStack(alignment: .top) {
@@ -127,8 +166,8 @@ struct MainContentView: View {
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture { showPalette = false }
-                    CommandPalette(isPresented: $showPalette, currentURL: active.wrappedValue.currentURL, initialText: paletteSeed) { url in
-                        active.wrappedValue.open(url)
+                    CommandPalette(isPresented: $showPalette, currentURL: active.currentURL, initialText: paletteSeed) { url in
+                        active.open(url)
                     }
                     .padding(.top, 48)
                 }
@@ -149,7 +188,7 @@ struct MainContentView: View {
 
     private func paneView(_ index: Int) -> some View {
         PaneView(
-            pane: $panes[index],
+            pane: panes[index],
             isActive: isDualPane && activePane == index,
             onActivate: { activePane = index },
             onSwitch: { target in
@@ -182,7 +221,8 @@ struct MainContentView: View {
 
 /// 单个文件面板：文件列表 + 路径栏 + 状态栏，自带目录加载与监视
 struct PaneView: View {
-    @Binding var pane: Pane
+    /// @Bindable 提供 $pane 投影，同时保留 @Observable 的细粒度失效
+    @Bindable var pane: Pane
     /// 双栏模式下的活动面板（单栏时恒为 false，不显示高亮）
     let isActive: Bool
     let onActivate: () -> Void
@@ -202,18 +242,29 @@ struct PaneView: View {
 
     @State private var isLoading = false
     @State private var loadToken = 0
+    @State private var loadTask: Task<Void, Never>?
     @State private var watcherSource: DispatchSourceFileSystemObject?
     @State private var watcherPath: String?
     @State private var watcherDebounce: DispatchWorkItem?
+    @State private var watcherReloadTask: Task<Void, Never>?
+    @State private var watcherNeedsReload = false
+    /// watcher 刷新代次：旧任务恢复时不能清掉新任务的引用
+    @State private var watcherRun = 0
 
-    /// 搜索过滤后的文件列表
+    /// 搜索过滤后的文件列表（Pane 内已缓存）
     var displayedFiles: [FileItem] { pane.displayedFiles }
 
-    /// 状态栏统计
+    /// 状态栏统计：无选中直接短路；有选中时单循环累加，不分配中间数组
     var selectedStats: (count: Int, size: Int64) {
-        let selected = pane.files.filter { pane.selectedURLs.contains($0.url) }
-        let totalSize: Int64 = selected.reduce(0) { $0 + ($1.size ?? 0) }
-        return (selected.count, totalSize)
+        let selected = pane.selectedURLs
+        guard !selected.isEmpty else { return (0, 0) }
+        var count = 0
+        var size: Int64 = 0
+        for item in pane.files where selected.contains(item.url) {
+            count += 1
+            size += item.size ?? 0
+        }
+        return (count, size)
     }
 
     var body: some View {
@@ -272,28 +323,32 @@ struct PaneView: View {
             pane.pendingSelection = nil
         }
         .onChange(of: pane.tableGeneration) { onTableRebuilt() }
-        .onChange(of: pane.searchText) { onTableRebuilt() }
         .onChange(of: showHiddenFiles) { loadFiles(clearSelection: false) }
         .onChange(of: refreshTick) { loadFiles(clearSelection: false) }
         .onAppear { loadFiles(clearSelection: true) }
-        .onDisappear { stopWatcher() }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+            stopWatcher()
+        }
     }
 
     private var statusBar: some View {
-        HStack(spacing: 8) {
+        let stats = selectedStats  // 每次 body 只算一次（原来被引用 4 次）
+        return HStack(spacing: 8) {
             if pane.searchText.isEmpty {
                 Text("\(pane.files.count) 个项目")
             } else {
                 Text("\(displayedFiles.count) / \(pane.files.count) 个项目")
             }
 
-            if selectedStats.count > 0 {
+            if stats.count > 0 {
                 Text("·")
-                Text("已选 \(selectedStats.count) 个")
+                Text("已选 \(stats.count) 个")
                     .foregroundStyle(.primary)
 
-                if selectedStats.size > 0 {
-                    Text(FileItem.bytes(selectedStats.size))
+                if stats.size > 0 {
+                    Text(FileItem.bytes(stats.size))
                 }
             }
 
@@ -306,10 +361,11 @@ struct PaneView: View {
         .padding(.vertical, 4)
     }
 
-    /// 后台线程枚举目录；token 使快速连续导航时旧的慢结果被丢弃
+    /// 后台线程枚举目录；token 使快速连续导航时旧的慢结果被丢弃，旧任务同时被取消
     private func loadFiles(clearSelection: Bool, select: URL? = nil) {
         loadToken += 1
         let token = loadToken
+        loadTask?.cancel()
         let url = pane.currentURL
         let showHidden = showHiddenFiles
         let service = fsService
@@ -321,11 +377,13 @@ struct PaneView: View {
             stopWatcher()
         }
         isLoading = true
-        Task {
-            let items = (try? await Task.detached(priority: .userInitiated) {
+        loadTask = Task {
+            let worker = Task.detached(priority: .userInitiated) {
                 try service.listDirectory(at: url, showHidden: showHidden)
-            }.value) ?? []
-            guard token == loadToken else { return }
+            }
+            let items = (try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })) ?? []
+            // 视图已消失 / 已有更新的加载：不再回写，也不再为死视图 startWatcher
+            guard !Task.isCancelled, token == loadToken else { return }
             // 诊断：排查 Table 崩溃时，终端里能看到崩溃前最后的列表变化
             print("[BitXplore] load \(url.path): \(pane.files.count) → \(items.count)")
             pane.setFiles(items, for: url)
@@ -344,6 +402,10 @@ struct PaneView: View {
     private func stopWatcher() {
         watcherDebounce?.cancel()
         watcherDebounce = nil
+        watcherRun += 1
+        watcherReloadTask?.cancel()
+        watcherReloadTask = nil
+        watcherNeedsReload = false
         watcherSource?.cancel()
         watcherSource = nil
         watcherPath = nil
@@ -355,10 +417,10 @@ struct PaneView: View {
         let path = watchedURL.path
         guard watcherPath != path else { return }
         stopWatcher()
-        watcherPath = path
 
         let fd = open(path, O_EVTONLY)
         guard fd >= 0 else { return }
+        watcherPath = path  // fd 成功打开后才记录，失败时下次还能重试
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
@@ -366,24 +428,10 @@ struct PaneView: View {
             queue: .main
         )
         source.setEventHandler { [self] in
-            // ponytail: 150ms 防抖合并写入风暴（构建目录、日志），极端乱序下可能应用旧快照，
-            // 靠 url 匹配 + 内容 diff 兜底；如需严格一致改用串行 single-flight
+            // ponytail: 150ms 防抖合并写入风暴（构建目录、日志）
             watcherDebounce?.cancel()
             let work = DispatchWorkItem { [self] in
-                let showHidden = showHiddenFiles
-                let service = fsService
-                Task.detached(priority: .utility) {
-                    let updated = (try? service.listDirectory(at: watchedURL, showHidden: showHidden)) ?? []
-                    await MainActor.run {
-                        guard watchedURL == pane.currentURL,
-                              watchedURL == pane.filesURL,
-                              updated != pane.files else { return }
-                        let existing = Set(updated.map(\.url))
-                        print("[BitXplore] watch \(watchedURL.path): \(pane.files.count) → \(updated.count)")
-                        pane.setFiles(updated, for: watchedURL)
-                        pane.selectedURLs = pane.selectedURLs.intersection(existing)
-                    }
-                }
+                scheduleWatcherReload(for: watchedURL)
             }
             watcherDebounce = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
@@ -391,6 +439,43 @@ struct PaneView: View {
         source.setCancelHandler { close(fd) }
         source.resume()
         watcherSource = source
+    }
+
+    /// watcher 触发的刷新：single-flight + 复用 loadToken，旧快照不覆盖新列表、慢列举不叠加
+    private func scheduleWatcherReload(for watchedURL: URL) {
+        guard watcherReloadTask == nil else {
+            watcherNeedsReload = true
+            return
+        }
+        watcherNeedsReload = false
+        watcherRun += 1
+        let run = watcherRun
+        let token = loadToken
+        let showHidden = showHiddenFiles
+        let service = fsService
+        watcherReloadTask = Task {
+            let worker = Task.detached(priority: .utility) {
+                try service.listDirectory(at: watchedURL, showHidden: showHidden)
+            }
+            let updated = (try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })) ?? []
+            // 已被 stopWatcher / 新一轮刷新取代：直接退出，不碰新任务的状态
+            guard run == watcherRun, !Task.isCancelled, token == loadToken else { return }
+            guard watchedURL == pane.currentURL,
+                  watchedURL == pane.filesURL,
+                  updated != pane.files else {
+                if run == watcherRun { watcherReloadTask = nil }
+                return
+            }
+            let existing = Set(updated.map(\.url))
+            print("[BitXplore] watch \(watchedURL.path): \(pane.files.count) → \(updated.count)")
+            pane.setFiles(updated, for: watchedURL)
+            pane.selectedURLs = pane.selectedURLs.intersection(existing)
+            watcherReloadTask = nil
+            if watcherNeedsReload {
+                watcherNeedsReload = false
+                scheduleWatcherReload(for: watchedURL)
+            }
+        }
     }
 }
 

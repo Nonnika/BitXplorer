@@ -122,11 +122,14 @@ struct FileSearch: Hashable, Sendable {
     /// - 常规搜索（无深度限制且非正则）优先走 Spotlight `MDQuery`
     /// - 未被 Spotlight 索引、带 `d:N` 深度限制或使用 `$REGX` 时，走 `getattrlistbulk(2)` 并行按层 BFS
     func find(in base: URL, limit: Int) -> [URL] {
-        guard limit > 0 else { return [] }
-        let cancel = CancelState()
+        guard limit > 0, !Task.isCancelled else { return [] }
         let collected = OSAllocatedUnfairLock(initialState: [URL]())
-        runSearch(in: base, limit: limit, cancel: cancel) { batch in
-            collected.withLock { $0.append(contentsOf: batch) }
+        // 把发起搜索的 Swift Task 的取消状态带给 GCD worker（它们读不到 Task.isCancelled）
+        withUnsafeCurrentTask { task in
+            let cancel = CancelState(task: task)
+            runSearch(in: base, limit: limit, cancel: cancel) { batch in
+                collected.withLock { $0.append(contentsOf: batch) }
+            }
         }
         return collected.withLock { $0 }
     }
@@ -166,9 +169,13 @@ private extension FileSearch {
         }
 
         private let state = OSAllocatedUnfairLock(initialState: State())
+        /// 发起搜索的 Task 句柄：同步搜索期间有效，让 GCD worker 也能读到取消状态
+        private let task: UnsafeCurrentTask?
+
+        init(task: UnsafeCurrentTask? = nil) { self.task = task }
 
         var isCancelled: Bool {
-            state.withLock { $0.cancelled } || Task.isCancelled
+            state.withLock { $0.cancelled } || task?.isCancelled == true || Task.isCancelled
         }
 
         func setActiveQuery(_ query: MDQuery?) {
@@ -325,6 +332,14 @@ private extension FileSearch {
         return isPackageExtension(String(name[extStart...]))
     }
 
+    /// Substring 版本：仅分配扩展名子串，避免为每个路径组件生成完整 String
+    static func isPackageName(_ name: Substring) -> Bool {
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return false }
+        let extStart = name.index(after: dot)
+        guard extStart < name.endIndex else { return false }
+        return isPackageExtension(String(name[extStart...]))
+    }
+
     func runSearch(in base: URL, limit: Int, cancel: CancelState, onBatch: @Sendable ([URL]) -> Void) {
         let matcher = Matcher(search: self)
         if let spotlightResults = spotlightSearch(in: base, limit: limit, matcher: matcher, cancel: cancel) {
@@ -443,8 +458,8 @@ private extension FileSearch {
             // 跳过路径任意一层是隐藏项，或上层属于包（如 .app）内部的内容
             var skip = false
             for idx in components.indices {
-                let comp = String(components[idx])
-                if comp.isEmpty || comp.hasPrefix(".") {
+                let comp = components[idx]
+                if comp.isEmpty || comp.first == "." {
                     skip = true
                     break
                 }

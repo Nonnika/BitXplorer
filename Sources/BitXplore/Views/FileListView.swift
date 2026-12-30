@@ -49,8 +49,10 @@ struct FileListView: View {
     /// 「神奇重命名」的对象，非空即弹出
     @State private var magicRenameURLs: [URL] = []
 
+    @State private var sortCache = FileListSortCache()
+    /// 排序结果缓存：files / sortOrder 未变时直接复用，避免每次 body/选中变化都全量 ICU 排序
     private var sortedFiles: [FileItem] {
-        files.sorted(using: sortOrder)
+        sortCache.sorted(files, order: sortOrder)
     }
 
     var body: some View {
@@ -131,7 +133,7 @@ struct FileListView: View {
         // 换目录、切换隐藏文件、删除/监听缩减、改搜索（或搜索下列表缩减）时重建整个 Table，而不是在旧表上 diff：
         // SwiftUI 的 Table 在“已滚到下方 + 数据骤减”时会拿旧的可见起始行去取新数据（ForEach.IDGenerator Index out of range 崩溃）。
         // 顺带让新目录从顶部开始；tableGeneration 仅在加载/监听结果就绪且需重建时变更，避免用新目录身份配旧数据
-        .id(TableIdentity(generation: tableGeneration, search: searchText))
+        .id(TableIdentity(generation: tableGeneration))
         .contextMenu(forSelectionType: URL.self) { urls in
             if urls.isEmpty {
                 backgroundMenu
@@ -154,8 +156,8 @@ struct FileListView: View {
             }
         }
         .renameAction { startRename() }
-        // Quick Look 打开时跟随选中项（↑↓ 浏览）
-        .onChange(of: selectedURLs) { QuickLook.shared.updateIfVisible(previewURLs(selectedURLs)) }
+        // Quick Look 打开时跟随选中项（↑↓ 浏览）；未打开时不算预览、不解压 zip
+        .onChange(of: selectedURLs) { refreshQuickLookIfVisible() }
         .onChange(of: newFolderTrigger) { startCreateFolder() }
         .onChange(of: renameTrigger) { startRename() }
         .onChange(of: currentURL) { cancelRename(); pendingRename = nil }
@@ -186,10 +188,34 @@ struct FileListView: View {
     @TableRowBuilder<FileItem>
     private var fileRows: some TableRowContent<FileItem> {
         ForEach(sortedFiles) { item in
-            // 拖出：多选时 Table 会为每个选中行取 provider；zip 包内条目在拖动开始时解出到临时目录
+            // 拖出：多选时 Table 会为每个选中行取 provider；普通磁盘条目直接给 URL，
+            // zip 包内条目改为后台解出到临时目录（避免拖动开始时在主线程解压整文件）
             TableRow(item)
                 .itemProvider {
-                    (try? fsService.materialize(item.url)).map { NSItemProvider(object: $0 as NSURL) }
+                    guard let (_, inner) = ZipArchive.split(item.url), !inner.isEmpty else {
+                        return NSItemProvider(object: item.url as NSURL)
+                    }
+                    let service = fsService
+                    let url = item.url
+                    let provider = NSItemProvider()
+                    provider.registerFileRepresentation(
+                        for: .fileURL,
+                        visibility: .all,
+                        openInPlace: false
+                    ) { completion in
+                        // completion 未标注 @Sendable（NSItemProvider 保证可在任意队列调用），转交后台任务前显式放行
+                        nonisolated(unsafe) let finish = completion
+                        Task.detached(priority: .userInitiated) {
+                            do {
+                                let resolved = try service.materialize(url)
+                                finish(resolved, false, nil)
+                            } catch {
+                                finish(nil, false, error)
+                            }
+                        }
+                        return nil
+                    }
+                    return provider
                 }
                 // 落在文件夹/zip 行上：放进该文件夹；落在普通文件行上：放进当前目录
                 .dropDestination(for: URL.self) { urls in
@@ -227,7 +253,7 @@ struct FileListView: View {
             openItems(selectedURLs)
             return .handled
         case .space:
-            QuickLook.shared.toggle(previewURLs(selectedURLs))
+            showQuickLook(for: selectedURLs)
             return .handled
         case .escape:
             guard QuickLook.shared.isVisible else { return .ignored }
@@ -359,51 +385,69 @@ struct FileListView: View {
 
     @ViewBuilder
     private func itemMenu(_ urls: Set<URL>) -> some View {
-        // 按列表顺序，保证复制路径等输出稳定
+        // 按列表顺序，保证复制路径等输出稳定（sortedFiles 已缓存，不再重排）
         let ordered = sortedFiles.map(\.url).filter(urls.contains)
         let single = ordered.count == 1 ? ordered.first : nil
-        let allZips = ordered.allSatisfy { ZipArchive.isZip($0) && !isDirectory($0) }
+        let zipMode = inZip
+        // 一次建索引：菜单里多次 isDirectory 判断不再线性扫描 files
+        let byURL = Dictionary(files.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        let isDir: (URL) -> Bool = { byURL[$0]?.isDirectory ?? $0.hasDirectoryPath }
+        let allZips = ordered.allSatisfy { ZipArchive.isZip($0) && !isDir($0) }
 
         Button("打开") { openItems(urls) }
-        if let first = ordered.first, !ordered.contains(where: isDirectory) {
+        if let first = ordered.first, !ordered.contains(where: isDir) {
             openWithMenu(for: first, all: ordered)
         }
         if let single, canEnter(single), let onOpenInOtherPane {
             Button("在另一栏中打开") { onOpenInOtherPane(single) }
         }
-        if !inZip, ordered.allSatisfy(isDirectory) {
+        if !zipMode, ordered.allSatisfy(isDir) {
             Button("添加到快速访问") {
                 favoritesData = SidebarFavorite.adding(ordered, to: favoritesData)
             }
         }
-        Button("快速查看") { QuickLook.shared.toggle(previewURLs(urls)) }
+        Button("快速查看") { showQuickLook(for: urls) }
         Divider()
 
         Button("剪切") { cutSelection(urls) }
-            .disabled(inZip)
+            .disabled(zipMode)
         Button("复制") { copySelection(urls) }
         Button("创建副本") {
-            selectedURLs = Set(fsService.duplicate(ordered))
-            onRefresh()
+            let service = fsService
+            Task {
+                let copies = await Task.detached(priority: .userInitiated) { service.duplicate(ordered) }.value
+                selectedURLs = Set(copies)
+                onRefresh()
+            }
         }
-        .disabled(inZip)
+        .disabled(zipMode)
         Button("重命名") { startRename(target: single) }
-            .disabled(single == nil || inZip)
-        Button("神奇重命名") { magicRenameURLs = ordered.filter { !isDirectory($0) } }
-            .disabled(inZip || ordered.allSatisfy(isDirectory))
+            .disabled(single == nil || zipMode)
+        Button("神奇重命名") { magicRenameURLs = ordered.filter { !isDir($0) } }
+            .disabled(zipMode || ordered.allSatisfy(isDir))
         Divider()
 
         Button(single.map { "压缩「\($0.lastPathComponent)」" } ?? "压缩 \(ordered.count) 个项目") {
-            if let zip = fsService.compress(ordered) { selectedURLs = [zip] }
-            onRefresh()
-        }
-        .disabled(inZip)
-        if allZips {
-            Button("解压到当前文件夹") {
-                selectedURLs = Set(ordered.compactMap { fsService.extractZip($0) })
+            let service = fsService
+            Task {
+                let zip = await Task.detached(priority: .userInitiated) { service.compress(ordered) }.value
+                if let zip { selectedURLs = [zip] }
                 onRefresh()
             }
-            .disabled(inZip)
+        }
+        .disabled(zipMode)
+        if allZips {
+            Button("解压到当前文件夹") {
+                let service = fsService
+                Task {
+                    let unpacked = await Task.detached(priority: .userInitiated) {
+                        ordered.compactMap { service.extractZip($0) }
+                    }.value
+                    selectedURLs = Set(unpacked)
+                    onRefresh()
+                }
+            }
+            .disabled(zipMode)
         }
         Divider()
 
@@ -415,15 +459,15 @@ struct FileListView: View {
             fsService.copyToPasteboard(ordered.map(\.lastPathComponent).joined(separator: "\n"))
         }
         Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting(ordered) }
-            .disabled(inZip)
+            .disabled(zipMode)
         if let single {
             // 文件夹在自身打开终端，文件在其所在目录
-            terminalMenu(for: isDirectory(single) ? single : currentURL)
+            terminalMenu(for: isDir(single) ? single : currentURL)
         }
         Divider()
 
         Button("移到废纸篓") { trashSelection(urls) }
-            .disabled(inZip)
+            .disabled(zipMode)
     }
 
     /// 打开方式：默认 App 排第一
@@ -432,7 +476,7 @@ struct FileListView: View {
         return Menu("打开方式") {
             ForEach(Array(apps.enumerated()), id: \.element) { index, app in
                 Button {
-                    fsService.open(urls, with: app)
+                    Task { await fsService.open(urls, with: app) }
                 } label: {
                     Label { Text(appName(app) + (index == 0 ? "（默认）" : "")) } icon: { appIcon(app) }
                 }
@@ -447,7 +491,7 @@ struct FileListView: View {
         return Menu("共享") {
             ForEach(Array(services.enumerated()), id: \.offset) { _, service in
                 Button {
-                    fsService.perform(service, with: urls)
+                    Task { await fsService.perform(service, with: urls) }
                 } label: {
                     Label { Text(service.menuItemTitle) } icon: { serviceIcon(service) }
                 }
@@ -496,13 +540,33 @@ struct FileListView: View {
         return panel.runModal() == .OK ? panel.url : nil
     }
 
+    /// 「打开方式」菜单每次渲染都会查磁盘/NSWorkspace：按路径缓存名称与 16pt 图标
+    // NSCache 本身线程安全；Swift 6 并发检查需要显式声明
+    private nonisolated(unsafe) static let appNameCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 64
+        return cache
+    }()
+    private nonisolated(unsafe) static let appIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
     private func appName(_ app: URL) -> String {
-        (FileManager.default.displayName(atPath: app.path) as NSString).deletingPathExtension
+        let key = app.path as NSString
+        if let hit = Self.appNameCache.object(forKey: key) { return hit as String }
+        let name = (FileManager.default.displayName(atPath: app.path) as NSString).deletingPathExtension
+        Self.appNameCache.setObject(name as NSString, forKey: key)
+        return name
     }
 
     private func appIcon(_ app: URL) -> Image {
+        let key = app.path as NSString
+        if let hit = Self.appIconCache.object(forKey: key) { return Image(nsImage: hit) }
         let icon = NSWorkspace.shared.icon(forFile: app.path)
         icon.size = NSSize(width: 16, height: 16)
+        Self.appIconCache.setObject(icon, forKey: key)
         return Image(nsImage: icon)
     }
 
@@ -513,19 +577,49 @@ struct FileListView: View {
     }
 
     private func drop(_ urls: [URL], into destination: URL) {
-        fsService.dropItems(urls, to: destination)
-        onRefresh()
+        let service = fsService
+        Task {
+            await service.dropItems(urls, to: destination)
+            onRefresh()
+        }
     }
 
-    /// 选中项按列表显示顺序（带行号，供 Quick Look 缩放动画定位），zip 包内文件解出后才能预览
-    /// （包内目录跳过：方向键浏览时每次都解出整个目录太重）
-    private func previewURLs(_ urls: Set<URL>) -> [QuickLook.Item] {
-        sortedFiles.enumerated().compactMap { row, item in
-            guard urls.contains(item.url),
-                  !(item.isDirectory && ZipArchive.split(item.url) != nil),
-                  let url = try? fsService.materialize(item.url) else { return nil }
-            return QuickLook.Item(row: row, url: url, icon: IconCache.icon(for: item))
+    /// Quick Look 打开时跟随选中项；未打开时不解压、不算预览
+    private func refreshQuickLookIfVisible() {
+        guard QuickLook.shared.isVisible else { return }
+        let selection = selectedURLs
+        Task {
+            let items = await previewItems(for: selection)
+            guard !Task.isCancelled, QuickLook.shared.isVisible, selection == selectedURLs else { return }
+            QuickLook.shared.updateIfVisible(items)
         }
+    }
+
+    private func showQuickLook(for urls: Set<URL>) {
+        Task {
+            let items = await previewItems(for: urls)
+            guard !Task.isCancelled else { return }
+            QuickLook.shared.toggle(items)
+        }
+    }
+
+    /// 选中项按列表显示顺序（带行号，供 Quick Look 缩放动画定位）；zip 包内文件的解压在后台进行
+    /// （包内目录跳过：方向键浏览时每次都解出整个目录太重）
+    private func previewItems(for urls: Set<URL>) async -> [QuickLook.Item] {
+        let candidates: [(row: Int, item: FileItem)] = sortedFiles.enumerated().compactMap { row, item in
+            guard urls.contains(item.url), !(item.isDirectory && ZipArchive.split(item.url) != nil) else { return nil }
+            return (row, item)
+        }
+        guard !candidates.isEmpty else { return [] }
+        let service = fsService
+        let resolved: [(row: Int, item: FileItem, url: URL)] = await Task.detached(priority: .userInitiated) {
+            candidates.compactMap { pair in
+                guard let url = try? service.materialize(pair.item.url) else { return nil }
+                return (pair.row, pair.item, url)
+            }
+        }.value
+        guard !Task.isCancelled else { return [] }
+        return resolved.map { QuickLook.Item(row: $0.row, url: $0.url, icon: IconCache.icon(for: $0.item)) }
     }
 
     /// 可以像目录一样进入：文件夹，或磁盘上的 zip（包内嵌套 zip 不支持，按文件打开）
@@ -538,8 +632,9 @@ struct FileListView: View {
         if urls.count == 1, let url = urls.first, canEnter(url) {
             onNavigate(url)
         } else {
-            for url in urls {
-                fsService.openFile(url)
+            let service = fsService
+            Task {
+                for url in urls { await service.openFile(url) }
             }
         }
     }
@@ -603,19 +698,32 @@ struct FileListView: View {
 
     private func pasteFromClipboard() {
         guard !clipboardURLs.isEmpty else { return }
-        let executed = fsService.pasteItems(clipboardURLs, to: currentURL, isCut: clipboardIsCut)
-        if clipboardIsCut && executed {
-            clipboardURLs = []
-            clipboardIsCut = false
+        let urls = clipboardURLs
+        let isCut = clipboardIsCut
+        let destination = currentURL
+        let service = fsService
+        Task {
+            let executed = await service.pasteItems(urls, to: destination, isCut: isCut)
+            if isCut && executed {
+                clipboardURLs = []
+                clipboardIsCut = false
+            }
+            onRefresh()
         }
-        onRefresh()
     }
 
     private func copySelection(_ urls: Set<URL>) {
         guard !urls.isEmpty else { return }
-        // zip 包内条目先解出，粘贴时才有真实文件可拷
-        clipboardURLs = urls.compactMap { try? fsService.materialize($0) }
-        clipboardIsCut = false
+        // zip 包内条目在后台解出，粘贴时才有真实文件可拷
+        let service = fsService
+        Task {
+            let resolved = await Task.detached(priority: .userInitiated) {
+                urls.compactMap { try? service.materialize($0) }
+            }.value
+            guard !Task.isCancelled else { return }
+            clipboardURLs = resolved
+            clipboardIsCut = false
+        }
     }
 
     private func cutSelection(_ urls: Set<URL>) {
@@ -627,8 +735,12 @@ struct FileListView: View {
 
     private func trashSelection(_ urls: Set<URL>) {
         guard !urls.isEmpty else { return }
-        fsService.moveToTrash(Array(urls))
-        onRefresh()
+        let service = fsService
+        let items = Array(urls)
+        Task {
+            await service.moveToTrash(items)
+            onRefresh()
+        }
     }
 }
 
@@ -639,13 +751,20 @@ enum IconCache {
     private static let cache = NSCache<NSString, NSImage>()
 
     static func icon(for item: FileItem) -> NSImage {
-        let url = item.url
-        let key = url.path as NSString
+        cachedIcon(path: item.url.path, isDirectory: item.isDirectory, fileExtension: item.fileExtension)
+    }
+
+    /// 按路径取图标（命令面板结果行等只有 URL 的场景）；缓存键为路径，不存在的路径按扩展名取类型图标
+    static func icon(path: String, fileExtension: String = "") -> NSImage {
+        cachedIcon(path: path, isDirectory: false, fileExtension: fileExtension)
+    }
+
+    private static func cachedIcon(path: String, isDirectory: Bool, fileExtension: String) -> NSImage {
+        let key = path as NSString
         if let hit = cache.object(forKey: key) { return hit }
-        // zip 包内条目不在磁盘上，按类型取图标
-        let image = FileManager.default.fileExists(atPath: url.path)
-            ? NSWorkspace.shared.icon(forFile: url.path)
-            : NSWorkspace.shared.icon(for: item.isDirectory ? .folder : UTType(filenameExtension: item.fileExtension) ?? .data)
+        let image = FileManager.default.fileExists(atPath: path)
+            ? NSWorkspace.shared.icon(forFile: path)
+            : NSWorkspace.shared.icon(for: isDirectory ? .folder : UTType(filenameExtension: fileExtension) ?? .data)
         image.size = NSSize(width: 20, height: 20)
         cache.setObject(image, forKey: key)
         return image
@@ -731,8 +850,23 @@ final class QuickLook: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegat
     }
 }
 
-/// Table 的身份：列表代次或搜索词变化即视为新表
+/// Table 的身份：仅由列表代次决定（换目录或可见条目减少时 Pane 会换新代次，规避 SwiftUI Table 骤减崩溃）
 private struct TableIdentity: Hashable {
     let generation: UUID
-    let search: String
+}
+
+/// 排序结果缓存：files / sortOrder 相同则复用上次的排序数组
+private final class FileListSortCache {
+    private var files: [FileItem] = []
+    private var order: [FileSortComparator] = []
+    private var result: [FileItem] = []
+
+    func sorted(_ files: [FileItem], order: [FileSortComparator]) -> [FileItem] {
+        if files == self.files, order == self.order { return result }
+        let sorted = files.sorted(using: order)
+        self.files = files
+        self.order = order
+        self.result = sorted
+        return sorted
+    }
 }

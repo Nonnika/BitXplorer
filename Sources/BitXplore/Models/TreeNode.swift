@@ -11,7 +11,7 @@ final class TreeNode: Identifiable {
     let symbolName: String
     let isDirectory: Bool
     /// 位于 iCloud 云盘（含开启了「桌面与文稿」同步的文件夹），侧边栏右侧显示云标
-    let isICloud: Bool
+    private(set) var isICloud: Bool
 
     var children: [TreeNode]?
     var isLoading = false
@@ -21,14 +21,15 @@ final class TreeNode: Identifiable {
         url: URL,
         name: String? = nil,
         symbolName: String = "folder",
-        isDirectory: Bool = true
+        isDirectory: Bool = true,
+        isICloud: Bool? = nil
     ) {
         self.url = url.standardizedFileURL
         self.name = name ?? (url.path == "/" ? "Macintosh HD" : url.lastPathComponent)
         self.symbolName = symbolName
         self.isDirectory = isDirectory
-        self.isICloud = (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
-            || url.path.contains("/Library/Mobile Documents/")
+        // 默认只用路径判断，避免每个节点在主线程初始化时同步查磁盘；准确值在 loadChildren 后台任务里补上
+        self.isICloud = isICloud ?? url.path.contains("/Library/Mobile Documents/")
     }
 
     func loadChildren() async {
@@ -37,26 +38,32 @@ final class TreeNode: Identifiable {
         defer { isLoading = false }
 
         let targetURL = self.url
-        let subdirectoryURLs = await Task.detached(priority: .userInitiated) { () -> [URL] in
-            let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
+        let result = await Task.detached(priority: .userInitiated) {
+            () -> (children: [(url: URL, isICloud: Bool)], isICloud: Bool) in
+            let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isUbiquitousItemKey]
             let contents = (try? FileManager.default.contentsOfDirectory(
                 at: targetURL,
                 includingPropertiesForKeys: keys,
                 options: [.skipsHiddenFiles]
             )) ?? []
 
-            return contents
-                .filter { url in
-                    guard !url.lastPathComponent.hasPrefix(".") else { return false }
-                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-                    return (values?.isDirectory ?? false) && !(values?.isPackage ?? false)
-                }
-                .sorted {
-                    $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
-                }
+            var children: [(url: URL, isICloud: Bool)] = []
+            for url in contents {
+                guard !url.lastPathComponent.hasPrefix(".") else { continue }
+                guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                      (values.isDirectory ?? false), !(values.isPackage ?? false) else { continue }
+                children.append((url, values.isUbiquitousItem == true || url.path.contains("/Library/Mobile Documents/")))
+            }
+            children.sort {
+                $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
+            }
+            let ownICloud = (try? targetURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
+                || targetURL.path.contains("/Library/Mobile Documents/")
+            return (children, ownICloud)
         }.value
 
-        let loaded = subdirectoryURLs.map { TreeNode(url: $0) }
+        if isICloud != result.isICloud { isICloud = result.isICloud }
+        let loaded = result.children.map { TreeNode(url: $0.url, isICloud: $0.isICloud) }
         children = loaded.isEmpty ? nil : loaded
         hasLoadedChildren = true
     }

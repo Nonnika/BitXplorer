@@ -136,12 +136,17 @@ struct TextReplace: Hashable, Sendable {
     }
 
     static func expand(_ pieces: [Piece], fileName: String, now: Date) -> String {
+        expand(pieces, fileName: fileName, now: now,
+               components: Calendar.current.dateComponents([.year, .month, .day], from: now))
+    }
+
+    private static func expand(_ pieces: [Piece], fileName: String, now: Date, components: DateComponents) -> String {
         pieces.map { piece in
             switch piece {
             case .text(let text): text
             case .fileName: fileName
             case .suffix: (fileName as NSString).pathExtension
-            case .dateTime(let pattern): format(now, pattern)
+            case .dateTime(let pattern): format(now, pattern, components: components)
             case .command(let raw): "$(\(raw))"  // parse 已保证不会出现在文本里
             case .wildcard: "*"  // 只有目标里 * 是通配，路径与替换里是字面的 *
             case .regex(let pattern): pattern  // parse 已保证只出现在目标里
@@ -151,19 +156,29 @@ struct TextReplace: Hashable, Sendable {
 
     /// 目标对应的正则：文字与变量转义，`*` 为 `.*`，`$REGX(…)` 原样嵌入
     func targetPattern(fileName: String, now: Date) -> String {
+        targetPattern(fileName: fileName, now: now,
+                      components: Calendar.current.dateComponents([.year, .month, .day], from: now))
+    }
+
+    private func targetPattern(fileName: String, now: Date, components: DateComponents) -> String {
         target.map { piece in
             switch piece {
             case .wildcard: ".*"
             case .regex(let pattern): "(?:\(pattern))"
-            default: NSRegularExpression.escapedPattern(for: Self.expand([piece], fileName: fileName, now: now))
+            default: NSRegularExpression.escapedPattern(for: Self.expand([piece], fileName: fileName, now: now, components: components))
             }
         }.joined()
     }
 
     /// 把文件名中所有非空匹配换成替换文本（字面插入）；跳过空匹配，否则 `*` 会在末尾再匹配一次空串
     func newName(for name: String, now: Date) -> String {
-        guard let regex = try? NSRegularExpression(pattern: targetPattern(fileName: name, now: now)) else { return name }
-        let replacement = Self.expand(self.replacement, fileName: name, now: now)
+        let components = Calendar.current.dateComponents([.year, .month, .day], from: now)
+        guard let regex = try? NSRegularExpression(pattern: targetPattern(fileName: name, now: now, components: components)) else { return name }
+        return newName(for: name, now: now, regex: regex, components: components)
+    }
+
+    private func newName(for name: String, now: Date, regex: NSRegularExpression, components: DateComponents) -> String {
+        let replacement = Self.expand(self.replacement, fileName: name, now: now, components: components)
         var out = "", last = name.startIndex
         for match in regex.matches(in: name, range: NSRange(name.startIndex..., in: name)) where match.range.length > 0 {
             guard let range = Range(match.range, in: name) else { continue }
@@ -174,7 +189,10 @@ struct TextReplace: Hashable, Sendable {
     }
 
     static func format(_ date: Date, _ pattern: String) -> String {
-        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        format(date, pattern, components: Calendar.current.dateComponents([.year, .month, .day], from: date))
+    }
+
+    private static func format(_ date: Date, _ pattern: String, components c: DateComponents) -> String {
         let (year, month, day) = (c.year ?? 0, c.month ?? 0, c.day ?? 0)
         var out = "", rest = Substring(pattern)
         while let ch = rest.first {
@@ -218,11 +236,24 @@ struct TextReplace: Hashable, Sendable {
     /// 对给定文件逐个算出新名字（文件夹跳过），`write` 为真时改名
     func rename(_ urls: [URL], now: Date = .now, write: Bool) -> [Change] {
         let fm = FileManager.default
+        let components = Calendar.current.dateComponents([.year, .month, .day], from: now)
+        // 目标不含 $FILENAME / $SUFFIX 时每个文件的正则完全相同：整批只编译一次并复用
+        let usesFileName = target.contains { piece in
+            switch piece { case .fileName, .suffix: return true; default: return false }
+        }
+        let sharedRegex: NSRegularExpression? = usesFileName
+            ? nil
+            : (try? NSRegularExpression(pattern: targetPattern(fileName: "", now: now, components: components)))
         var seen = Set<URL>(), taken = Set<String>(), changes: [Change] = []
         for url in urls where !Task.isCancelled {
             guard seen.insert(url.standardizedFileURL).inserted, !Self.isFolder(url) else { continue }
             let name = url.lastPathComponent
-            let newName = newName(for: name, now: now)
+            let newName: String
+            if let sharedRegex {
+                newName = self.newName(for: name, now: now, regex: sharedRegex, components: components)
+            } else {
+                newName = self.newName(for: name, now: now)
+            }
             guard newName != name else { continue }
             let destination = url.deletingLastPathComponent().appendingPathComponent(newName)
             // 文件系统多不区分大小写：只改大小写（a.png → A.png）不算重名
