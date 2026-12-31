@@ -14,6 +14,9 @@ Thumbs.db
 # 构建产物（package_app.sh 输出目录）
 build/
 
+# Alma 本地临时目录
+.alma/
+
 # Xcode
 xcuserdata/
 *.xcuserstate
