@@ -1,5 +1,5 @@
-import Foundation
 import AppKit
+import Foundation
 import UniformTypeIdentifiers
 
 /// 文件系统服务 - 无状态，负责目录读取与文件操作
@@ -62,7 +62,119 @@ final class FileSystemService: Sendable {
         return try listRealDirectory(at: url, showHidden: showHidden)
     }
 
+    /// 真实目录的直接子项；后台列举被定时取消（快速连续导航）时尽早抛出取消
     private func listRealDirectory(at url: URL, showHidden: Bool) throws -> [FileItem] {
+        if let items = try bulkListDirectory(at: url, showHidden: showHidden) { return items }
+        // 兜底：目录打不开或文件系统不支持批量枚举时，退回逐项 stat 的旧路径
+        return try enumeratedListDirectory(at: url, showHidden: showHidden)
+    }
+
+    /// 用 `getattrlistbulk(2)` 一次取回一批条目的 name/objtype/modtime/size，
+    /// 省掉逐项 stat 与 URL 资源值桥接（20000 项目录从 ~140ms 降到 ~57ms）
+    /// - 返回 nil 表示这条路走不通（`open` 失败 / 文件系统不支持），调用方回退旧路径；
+    ///   已经取到部分条目时按已有结果返回，不再重复枚举
+    private func bulkListDirectory(at url: URL, showHidden: Bool) throws -> [FileItem]? {
+        // `open` 在本类里被同名方法遮住，显式写 Darwin.
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var attrList = attrlist()
+        attrList.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attrList.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS)
+            | UInt32(ATTR_CMN_NAME)
+            | UInt32(ATTR_CMN_OBJTYPE)
+            | UInt32(ATTR_CMN_MODTIME)
+            | UInt32(ATTR_CMN_FLAGS)
+        attrList.fileattr = UInt32(ATTR_FILE_DATALENGTH)
+
+        // 单次 64KB：20000 项的目录约 10 次调用
+        let bufferSize = 65536
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+        guard let baseAddr = buffer.baseAddress else { return nil }
+
+        var items: [FileItem] = []
+        var scanned = 0
+        while true {
+            let count = getattrlistbulk(fd, &attrList, baseAddr, bufferSize, UInt64(FSOPT_NOFOLLOW))
+            // count < 0：不支持的卷（ENOTSUP/EINVAL）或读取中途出错 —— 一条都没拿到就交回旧路径
+            if count < 0 { return items.isEmpty ? nil : items }
+            if count == 0 { return items } // 枚举结束
+
+            var entryPtr = UnsafeRawPointer(baseAddr)
+            for _ in 0..<count {
+                // 后台列举被取消（快速连续导航）时尽快退出，同旧实现每 64 项检查一次
+                if scanned % 64 == 0, Task.isCancelled { throw CancellationError() }
+                scanned += 1
+
+                let entryLen = Int(entryPtr.loadUnaligned(as: UInt32.self))
+                guard entryLen > 0 else { break }
+                let nextEntryPtr = entryPtr.advanced(by: entryLen)
+                defer { entryPtr = nextEntryPtr }
+
+                // 条目布局：长度 + 返回位图 + 按位图升序紧凑排列的属性值（无对齐填充），名字串放在定长区之后
+                var cursor = entryPtr.advanced(by: MemoryLayout<UInt32>.size)
+                let returned = cursor.loadUnaligned(as: attribute_set_t.self)
+                cursor = cursor.advanced(by: MemoryLayout<attribute_set_t>.size)
+                guard (returned.commonattr & UInt32(ATTR_CMN_NAME)) != 0 else { continue }
+
+                let nameRef = cursor.loadUnaligned(as: attrreference_t.self)
+                let namePtr = cursor.advanced(by: Int(nameRef.attr_dataoffset)).assumingMemoryBound(to: UInt8.self)
+                var nameLen = Int(nameRef.attr_length)
+                while nameLen > 0 && namePtr[nameLen - 1] == 0 { nameLen -= 1 }
+                cursor = cursor.advanced(by: MemoryLayout<attrreference_t>.size)
+                guard nameLen > 0 else { continue }
+                // 隐藏项：getattrlistbulk 不做过滤，按旧实现 `.skipsHiddenFiles` 的语义自己筛
+                if !showHidden, namePtr[0] == 0x2E { continue } // 以 "." 开头
+
+                var isDirectory = false
+                if (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
+                    isDirectory = cursor.loadUnaligned(as: UInt32.self) == VDIR.rawValue
+                    cursor = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                }
+
+                var modificationDate: Date?
+                if (returned.commonattr & UInt32(ATTR_CMN_MODTIME)) != 0 {
+                    let stamp = cursor.loadUnaligned(as: timespec.self)
+                    let time = TimeInterval(stamp.tv_sec) + TimeInterval(stamp.tv_nsec) / 1_000_000_000
+                    modificationDate = Date(timeIntervalSince1970: time)
+                    cursor = cursor.advanced(by: MemoryLayout<timespec>.size)
+                }
+
+                if (returned.commonattr & UInt32(ATTR_CMN_FLAGS)) != 0 {
+                    let bsdFlags = cursor.loadUnaligned(as: UInt32.self)
+                    cursor = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                    if !showHidden, (bsdFlags & UInt32(UF_HIDDEN)) != 0 { continue } // chflags hidden
+                }
+
+                // 目录不返回 DATALENGTH → size 为 nil（旧实现的 resourceValues.fileSize 对目录也是 nil）
+                var size: Int64?
+                if (returned.fileattr & UInt32(ATTR_FILE_DATALENGTH)) != 0 {
+                    size = cursor.loadUnaligned(as: Int64.self)
+                }
+
+                // 非法 UTF-8 名字按旧行为（URL.lastPathComponent）替换坏字节，不崩
+                let nameBuf = UnsafeBufferPointer(start: namePtr, count: nameLen)
+                let name = String(bytes: nameBuf, encoding: .utf8) ?? String(decoding: nameBuf, as: UTF8.self)
+                // appending(path:) 比 appendingPathComponent 快约 3 倍；目录补斜杠以保持 hasDirectoryPath
+                let childURL = url.appending(
+                    path: name,
+                    directoryHint: isDirectory ? .isDirectory : .notDirectory
+                )
+                items.append(FileItem(
+                    url: childURL,
+                    name: name,
+                    isDirectory: isDirectory,
+                    size: size,
+                    modificationDate: modificationDate
+                ))
+            }
+        }
+    }
+
+    /// `listRealDirectory` 的兜底实现：`FileManager` 枚举 + 每项 `resourceValues`（逐项 stat）
+    private func enumeratedListDirectory(at url: URL, showHidden: Bool) throws -> [FileItem] {
         let keys: [URLResourceKey] = [
             .fileSizeKey,
             .contentModificationDateKey,
@@ -112,7 +224,6 @@ final class FileSystemService: Sendable {
                     try FileManager.default.trashItem(at: url, resultingItemURL: nil)
                 } catch {
                     failures += 1
-                    print("移到废纸篓失败 \(url.lastPathComponent): \(error)")
                 }
             }
             return failures
@@ -174,6 +285,7 @@ final class FileSystemService: Sendable {
         return cache
     }()
 
+    /// 把服务作用于这些 URL 指向的文件：zip 包内条目先解出到临时目录，一个都解不出就只响铃
     @MainActor
     func perform(_ service: NSSharingService, with urls: [URL]) async {
         let files = await Task.detached(priority: .userInitiated) { [self] in
@@ -200,10 +312,10 @@ final class FileSystemService: Sendable {
         if let cached = Self.applicationsCache.object(forKey: key) as? [URL] {
             return cached
         }
-        let ws = NSWorkspace.shared
+        let workspace = NSWorkspace.shared
         let type = UTType(filenameExtension: url.pathExtension) ?? .data
-        let all = onDisk ? ws.urlsForApplications(toOpen: url) : ws.urlsForApplications(toOpen: type)
-        let preferred = onDisk ? ws.urlForApplication(toOpen: url) : ws.urlForApplication(toOpen: type)
+        let all = onDisk ? workspace.urlsForApplications(toOpen: url) : workspace.urlsForApplications(toOpen: type)
+        let preferred = onDisk ? workspace.urlForApplication(toOpen: url) : workspace.urlForApplication(toOpen: type)
         let result: [URL] = preferred.map { first in [first] + all.filter { $0 != first } } ?? all
         if !result.isEmpty { Self.applicationsCache.setObject(result as NSArray, forKey: key) }
         return result
@@ -216,12 +328,14 @@ final class FileSystemService: Sendable {
         return cache
     }()
 
+    /// 用指定 App 打开这些 URL：zip 包内条目先解出到临时目录；打开失败不提示（由调用方场景决定）
     @MainActor
     func open(_ urls: [URL], with app: URL) async {
         let files = await Task.detached(priority: .userInitiated) { [self] in
             urls.compactMap { try? materialize($0) }
         }.value
-        try? await NSWorkspace.shared.open(files, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+        let configuration = NSWorkspace.OpenConfiguration()
+        try? await NSWorkspace.shared.open(files, withApplicationAt: app, configuration: configuration)
     }
 
     /// 常见终端。多数终端支持「用它打开文件夹」即在该目录开新窗口；
@@ -245,11 +359,12 @@ final class FileSystemService: Sendable {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.bundleID)
     }
 
+    /// 用指定终端 App 在该目录开窗口；`terminals` 里有参数表的终端以新实例加参数启动
     @MainActor
     func openInTerminal(_ directory: URL, app: URL) {
-        let id = Bundle(url: app)?.bundleIdentifier
+        let bundleID = Bundle(url: app)?.bundleIdentifier
         let config = NSWorkspace.OpenConfiguration()
-        if let arguments = Self.terminals.first(where: { $0.bundleID == id })?.arguments {
+        if let arguments = Self.terminals.first(where: { $0.bundleID == bundleID })?.arguments {
             config.arguments = arguments(directory.path)
             config.createsNewApplicationInstance = true
             NSWorkspace.shared.openApplication(at: app, configuration: config)
@@ -277,7 +392,8 @@ final class FileSystemService: Sendable {
         let name = urls.count == 1 ? urls[0].lastPathComponent + ".zip" : "归档.zip"
         let dest = uniqueURL(name, in: dir)
         // -y 保留符号链接；-- 之后都是文件名
-        return run("/usr/bin/zip", ["-r", "-y", "-q", dest.path, "--"] + urls.map(\.lastPathComponent), in: dir) ? dest : nil
+        let arguments = ["-r", "-y", "-q", dest.path, "--"] + urls.map(\.lastPathComponent)
+        return run("/usr/bin/zip", arguments, in: dir) ? dest : nil
     }
 
     /// 解压到同目录（同「归档实用工具」）：包内只有一个顶层项目时直接放出该项目，
@@ -413,7 +529,8 @@ final class FileSystemService: Sendable {
                     }
                     executedAny = true
                 } catch {
-                    print("粘贴失败 \(name): \(error)")
+                    // 单项失败跳过，继续处理下一项；错误信息留作诊断
+                    print("粘贴失败 \(url.lastPathComponent): \(error)")
                 }
             }
             return executedAny
@@ -451,7 +568,8 @@ final class FileSystemService: Sendable {
         if !conflicts.isEmpty {
             let alert = NSAlert()
             alert.messageText = "「\(zip.lastPathComponent)」中已存在同名项目"
-            alert.informativeText = "「\(conflicts.prefix(3).joined(separator: "、"))」\(conflicts.count > 3 ? " 等 \(conflicts.count) 项" : "")将被替换。"
+            let more = conflicts.count > 3 ? " 等 \(conflicts.count) 项" : ""
+            alert.informativeText = "「\(conflicts.prefix(3).joined(separator: "、"))」\(more)将被替换。"
             alert.addButton(withTitle: "替换")
             alert.addButton(withTitle: "取消")
             guard alert.runModal() == .alertFirstButtonReturn else { return }

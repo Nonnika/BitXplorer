@@ -10,16 +10,19 @@ import UniformTypeIdentifiers
 /// - 范围：`g` 不限层级（默认）；`d:N` 最多 N 层，`d:1` 只搜当前目录
 /// - 类型：`f` 只要文件，`d` 只要文件夹，默认都要。范围与类型写法互不冲突，顺序随意
 struct FileSearch: Hashable, Sendable {
+    /// 目标类型：`f` 只要文件、`d` 只要文件夹，默认都要
     enum Kind: Hashable, Sendable { case any, file, folder }
 
     /// 按未转义的 `*` 切开后的字面片段（已去掉转义符）；只有一段即无通配
     let parts: [String]
+    /// 最多向下搜的层数；nil 为不限层级（`g`）
     var maxDepth: Int?
     var kind = Kind.any
     /// `$REGX(…)` 中的正则；有值时忽略 parts
     var regex: String?
 
-    var hasWildcard: Bool { parts.count > 1 }
+    /// 名称不含 `*` 时为「包含」匹配，含 `*` 时按通配匹配
+    private var hasWildcard: Bool { parts.count > 1 }
 
     /// 解析 `/` 之后的部分；失败时返回给用户看的错误
     static func parse(_ input: some StringProtocol) -> Result<FileSearch, ParseError> {
@@ -33,21 +36,21 @@ struct FileSearch: Hashable, Sendable {
             do { _ = try compile(pattern) } catch { return .failure(.badRegex(error.localizedDescription)) }
             search = FileSearch(parts: [""], regex: pattern)
         }
-        var seenScope = false, seenKind = false
+        var hasSeenScope = false, hasSeenKind = false
         for option in segments.dropFirst() where !option.isEmpty {
             switch option.lowercased() {
-            case "g" where !seenScope:
-                seenScope = true
-            case let o where o.hasPrefix("d:") && !seenScope:
+            case "g" where !hasSeenScope:
+                hasSeenScope = true
+            case let o where o.hasPrefix("d:") && !hasSeenScope:
                 guard let n = Int(o.dropFirst(2)), n >= 1 else { return .failure(.badDepth(option)) }
                 search.maxDepth = n
-                seenScope = true
-            case "f" where !seenKind:
+                hasSeenScope = true
+            case "f" where !hasSeenKind:
                 search.kind = .file
-                seenKind = true
-            case "d" where !seenKind:
+                hasSeenKind = true
+            case "d" where !hasSeenKind:
                 search.kind = .folder
-                seenKind = true
+                hasSeenKind = true
             default:
                 return .failure(.unknownOption(option))
             }
@@ -55,6 +58,7 @@ struct FileSearch: Hashable, Sendable {
         return .success(search)
     }
 
+    /// 解析失败的原因；`message` 为给用户看的提示
     enum ParseError: Error, Hashable {
         case unknownOption(String), badDepth(String), badRegex(String)
 
@@ -70,24 +74,25 @@ struct FileSearch: Hashable, Sendable {
     /// `\x` 转义为字面 x；未转义的 `*` 作为分隔
     private static func splitPattern(_ pattern: String) -> [String] {
         var parts = [""]
-        var escaping = false
+        var isEscaping = false
         for ch in pattern {
-            if escaping {
+            if isEscaping {
                 parts[parts.count - 1].append(ch)
-                escaping = false
+                isEscaping = false
             } else if ch == "\\" {
-                escaping = true
+                isEscaping = true
             } else if ch == "*" {
                 parts.append("")
             } else {
                 parts[parts.count - 1].append(ch)
             }
         }
-        if escaping { parts[parts.count - 1].append("\\") }
+        if isEscaping { parts[parts.count - 1].append("\\") }
         return parts
     }
 
-    static func compile(_ pattern: String) throws -> NSRegularExpression {
+    /// 编译 `$REGX(…)` 用的正则，统一按不区分大小写
+    private static func compile(_ pattern: String) throws -> NSRegularExpression {
         try NSRegularExpression(pattern: pattern, options: .caseInsensitive)
     }
 
@@ -155,13 +160,15 @@ struct FileSearch: Hashable, Sendable {
     }
 }
 
-// MARK: - Search Engine
+// MARK: - 搜索引擎
 
 private extension FileSearch {
+    /// MDQuery 本身跨线程使用安全，但类型未标 Sendable，靠这层包装通过并发检查
     struct UncheckedQuery: @unchecked Sendable {
         let query: MDQuery
     }
 
+    /// 搜索取消状态：把 Task 的取消与正在跑的 MDQuery 串起来，GCD worker 也能读到
     final class CancelState: @unchecked Sendable {
         private struct State {
             var cancelled = false
@@ -174,10 +181,12 @@ private extension FileSearch {
 
         init(task: UnsafeCurrentTask? = nil) { self.task = task }
 
+        /// 已取消（含发起 Task 与当前线程的取消）
         var isCancelled: Bool {
             state.withLock { $0.cancelled } || task?.isCancelled == true || Task.isCancelled
         }
 
+        /// 登记正在执行的查询，好让随后的 `cancel()` 能立即停掉它
         func setActiveQuery(_ query: MDQuery?) {
             let wrapped = query.map { UncheckedQuery(query: $0) }
             let alreadyCancelled = state.withLock { s -> Bool in
@@ -189,6 +198,7 @@ private extension FileSearch {
             }
         }
 
+        /// 标记取消并停掉登记中的查询（MDQuery 同步执行时只能这样中断）
         func cancel() {
             let query = state.withLock { s -> UncheckedQuery? in
                 s.cancelled = true
@@ -224,6 +234,7 @@ private extension FileSearch {
             }
         }
 
+        /// 文件名匹配；纯 ASCII 模式走字节比对，其他交给 `FileSearch.matches`
         func matches(name: String) -> Bool {
             if let asciiParts {
                 var mutable = name
@@ -234,6 +245,7 @@ private extension FileSearch {
             return search.matches(name: name, compiled: compiledRegex)
         }
 
+        /// `getattrlistbulk` 直接给出的 UTF-8 字节，省掉先构造 String
         func matchesUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
             if let asciiParts {
                 return Self.matchesASCII(bytes, parts: asciiParts)
@@ -255,7 +267,10 @@ private extension FileSearch {
             return true
         }
 
-        private static func findASCII(_ bytes: UnsafeBufferPointer<UInt8>, in range: Range<Int>, pattern: [UInt8]) -> Int? {
+        /// 在 `range` 里找 `pattern`（已转小写）第一次出现的位置
+        private static func findASCII(
+            _ bytes: UnsafeBufferPointer<UInt8>, in range: Range<Int>, pattern: [UInt8]
+        ) -> Int? {
             let plen = pattern.count
             if plen == 0 { return range.lowerBound }
             let limit = range.upperBound - plen
@@ -287,7 +302,8 @@ private extension FileSearch {
                 lo &+= head.count
             }
             if let tail = parts.last, !tail.isEmpty {
-                guard hi - lo >= tail.count, equalsASCII(bytes, at: hi - tail.count, pattern: tail) else { return false }
+                guard hi - lo >= tail.count,
+                      equalsASCII(bytes, at: hi - tail.count, pattern: tail) else { return false }
                 hi &-= tail.count
             }
             for mid in parts.dropFirst().dropLast() where !mid.isEmpty {
@@ -303,6 +319,7 @@ private extension FileSearch {
         initialState: [String: (indexed: Bool, at: ContinuousClock.Instant)]()
     )
 
+    /// 扩展名是否属于包（.app、.rtfd 等），结果按扩展名缓存：UTType 查询不便宜
     static func isPackageExtension(_ ext: String) -> Bool {
         let lower = ext.lowercased()
         if let cached = packageExtensionCache.withLock({ $0[lower] }) {
@@ -313,6 +330,7 @@ private extension FileSearch {
         return isPkg
     }
 
+    /// 文件名是否属于包：直接看字节，省掉构造 String
     static func isPackageName(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
         guard bytes.count > 1 else { return false }
         var dotIndex = bytes.count - 1
@@ -325,13 +343,6 @@ private extension FileSearch {
         return isPackageExtension(ext)
     }
 
-    static func isPackageName(_ name: String) -> Bool {
-        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return false }
-        let extStart = name.index(after: dot)
-        guard extStart < name.endIndex else { return false }
-        return isPackageExtension(String(name[extStart...]))
-    }
-
     /// Substring 版本：仅分配扩展名子串，避免为每个路径组件生成完整 String
     static func isPackageName(_ name: Substring) -> Bool {
         guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return false }
@@ -340,6 +351,7 @@ private extension FileSearch {
         return isPackageExtension(String(name[extStart...]))
     }
 
+    /// 先试 Spotlight，拿不到结果（未索引等）再退回 BFS
     func runSearch(in base: URL, limit: Int, cancel: CancelState, onBatch: @Sendable ([URL]) -> Void) {
         let matcher = Matcher(search: self)
         if let spotlightResults = spotlightSearch(in: base, limit: limit, matcher: matcher, cancel: cancel) {
@@ -352,12 +364,14 @@ private extension FileSearch {
         bfsSearch(in: base, limit: limit, matcher: matcher, cancel: cancel, onBatch: onBatch)
     }
 
-    // MARK: - Spotlight MDQuery Path
+    // MARK: - Spotlight MDQuery 路径
 
+    /// 去掉末尾多余的 `/`（根目录 `/` 除外），Spotlight 结果与 BFS 路径才好对齐比较
     static func normalizePath(_ path: String) -> String {
         path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
     }
 
+    /// 转义 `kMDItemFSName` 查询串里的字面量（`\` `"` `*` `?`）
     static func escapeSpotlightLiteral(_ text: String) -> String {
         var out = ""
         out.reserveCapacity(text.count)
@@ -373,6 +387,7 @@ private extension FileSearch {
         return out
     }
 
+    /// 目录是否被 Spotlight 索引（结果缓存 30 秒）：未索引的卷直接走 BFS
     static func isSpotlightIndexed(_ basePath: String) -> Bool {
         let unindexedPrefixes = ["/tmp", "/private/tmp", "/var", "/private/var", "/dev"]
         if unindexedPrefixes.contains(where: { basePath == $0 || basePath.hasPrefix($0 + "/") }) {
@@ -391,6 +406,7 @@ private extension FileSearch {
         return indexed
     }
 
+    /// 试查一条，判断该目录有没有索引
     private static func probeSpotlight(_ basePath: String) -> Bool {
         guard let probe = MDQueryCreate(kCFAllocatorDefault, "kMDItemFSName == \"*\"" as CFString, nil, nil) else {
             return false
@@ -402,6 +418,7 @@ private extension FileSearch {
         return MDQueryGetResultCount(probe) > 0
     }
 
+    /// 走 Spotlight；返回 nil 表示这条查询用不了（未索引、结果被截断等），交给 BFS
     func spotlightSearch(in base: URL, limit: Int, matcher: Matcher, cancel: CancelState) -> [URL]? {
         guard regex == nil, maxDepth == nil, parts.contains(where: { !$0.isEmpty }), limit > 0 else {
             return nil
@@ -456,19 +473,19 @@ private extension FileSearch {
             guard !components.isEmpty else { continue }
 
             // 跳过路径任意一层是隐藏项，或上层属于包（如 .app）内部的内容
-            var skip = false
+            var shouldSkip = false
             for idx in components.indices {
                 let comp = components[idx]
                 if comp.isEmpty || comp.first == "." {
-                    skip = true
+                    shouldSkip = true
                     break
                 }
                 if idx < components.count - 1, Self.isPackageName(comp) {
-                    skip = true
+                    shouldSkip = true
                     break
                 }
             }
-            if skip { continue }
+            if shouldSkip { continue }
 
             let lastName = String(components[components.count - 1])
             guard matcher.matches(name: lastName) else { continue }
@@ -491,9 +508,12 @@ private extension FileSearch {
         return Array(candidates.prefix(limit).map(\.url))
     }
 
-    // MARK: - Parallel Level-by-Level BFS (getattrlistbulk)
+    // MARK: - 并行按层 BFS（getattrlistbulk）
 
-    func bfsSearch(in base: URL, limit: Int, matcher: Matcher, cancel: CancelState, onBatch: @Sendable ([URL]) -> Void) {
+    /// 按层 BFS：一层里的目录用 `concurrentPerform` 并行读，单目录时省掉并行的开销
+    func bfsSearch(
+        in base: URL, limit: Int, matcher: Matcher, cancel: CancelState, onBatch: @Sendable ([URL]) -> Void
+    ) {
         let rootPath = Self.normalizePath(base.path)
         var currentLevel = [rootPath]
         var depth = 1
@@ -617,6 +637,8 @@ private extension FileSearch {
         }
     }
 
+    /// 用 `getattrlistbulk(2)` 一次拿一批条目属性；不支持的文件系统退回 `readDirectoryPOSIX`
+    /// - `onMatch` 返回 false 表示预算已用完或已取消，立即停止
     private static func readDirectory(
         dirPath: String,
         kind: Kind,
@@ -715,17 +737,17 @@ private extension FileSearch {
                 if (finderFlags & 0x4000) != 0 { continue }
 
                 let nameBuf = UnsafeBufferPointer(start: namePtr, count: nameLen)
-                let wantMatch = (kind == .any || (kind == .folder) == isFolder) && matcher.matchesUTF8(nameBuf)
+                let shouldMatch = (kind == .any || (kind == .folder) == isFolder) && matcher.matchesUTF8(nameBuf)
                 let shouldDescend = isFolder && canDescend && (finderFlags & 0x2000) == 0 && !isPackageName(nameBuf)
 
-                if !wantMatch && !shouldDescend { continue }
+                if !shouldMatch && !shouldDescend { continue }
 
                 let name = String(decoding: nameBuf, as: UTF8.self)
                 let childPath = childPrefix + name
                 if shouldDescend {
                     nextDirs.append(childPath)
                 }
-                if wantMatch {
+                if shouldMatch {
                     let url = URL(fileURLWithPath: childPath, isDirectory: isFolder)
                     if !onMatch(url) { return }
                 }
@@ -733,6 +755,7 @@ private extension FileSearch {
         }
     }
 
+    /// `readDirectory` 的兜底实现：`readdir` 拿不全类型时补一次 `lstat`
     private static func readDirectoryPOSIX(
         dirPath: String,
         childPrefix: String,
@@ -771,13 +794,13 @@ private extension FileSearch {
                     }
                     if (bsdFlags & UInt32(UF_HIDDEN)) != 0 { return true }
 
-                    let wantMatch = (kind == .any || (kind == .folder) == isFolder) && matcher.matchesUTF8(nameBuf)
+                    let shouldMatch = (kind == .any || (kind == .folder) == isFolder) && matcher.matchesUTF8(nameBuf)
                     let shouldDescend = isFolder && canDescend && !isPackageName(nameBuf)
 
                     if shouldDescend {
                         nextDirs.append(childPath)
                     }
-                    if wantMatch {
+                    if shouldMatch {
                         let url = URL(fileURLWithPath: childPath, isDirectory: isFolder)
                         return onMatch(url)
                     }

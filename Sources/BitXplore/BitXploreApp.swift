@@ -1,7 +1,7 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
-/// 关于窗口
+/// 关于窗口：应用图标、版本、系统要求与项目链接
 struct AboutView: View {
     var body: some View {
         VStack(spacing: 16) {
@@ -32,34 +32,54 @@ struct AboutView: View {
     }
 }
 
+/// 跨场景共享的焦点值：主窗口写入、菜单命令读取，用于区分 ⌘W 关栏还是关窗口
 extension FocusedValues {
-    /// 主窗口为 key 时提供其是否处于双栏，用于区分 ⌘W 关栏还是关窗口
+    /// 主窗口为 key 时提供其是否处于双栏
     @Entry var mainWindowIsDualPane: Bool?
 }
 
+/// 应用入口：持有全部顶层状态（面板、剪贴板、各触发器），定义主窗口与菜单命令，
+/// 并在首次启动时打开权限引导窗口
 @main
 struct BitXploreApp: App {
+    // MARK: - 环境与状态
+
     @Environment(\.openWindow) private var openWindow
     @FocusedValue(\.mainWindowIsDualPane) private var mainWindowIsDualPane
 
+    /// 侧边栏根节点（快速访问 + 目录树）
     @State private var sidebarRoots: [TreeNode] = TreeNode.defaultRoots()
-    /// 双栏模式（⌘D）：panes[1] 仅在开启时显示；菜单命令作用于 activePane
+    /// 左右两栏的模型：开启双栏（⌘D）时 panes[1] 才显示，菜单命令作用于 activePane
     @State private var panes = [Pane(), Pane()]
+    /// 活动栏索引（0 左栏 / 1 右栏）
     @State private var activePane = 0
+    /// 是否处于双栏模式（⌘D 切换）
     @State private var isDualPane = false
+    /// 双栏分隔条位置（0~1），经 MainContentView.clampSplit 夹紧
     @State private var splitFraction: CGFloat = 0.5
+    /// ⌘F 触发计数器，MainContentView 监听后聚焦搜索框
     @State private var searchFocusTrigger = 0
+    /// ⌘P 触发计数器，MainContentView 监听后打开命令面板
     @State private var paletteTrigger = 0
+    /// 剪贴板中的文件 URL，复制与剪切共用
     @State private var clipboardURLs: [URL] = []
+    /// 剪贴板内容是否为剪切：粘贴后移动文件并清空，复制则保留
     @State private var clipboardIsCut = false
-    @State private var showHiddenFiles = false
+    /// 是否显示隐藏文件（⌘⇧. 切换）
+    @State private var isShowingHiddenFiles = false
     /// App 级操作（粘贴/废纸篓）完成后 +1，MainContentView 监听后重载列表
     @State private var refreshTick = 0
+    /// 首次启动引导是否已展示（已安装版本沿用同名键，勿改键名）
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
-    @AppStorage("vimMode") private var vimMode = true
+    /// 是否启用 Vim 键位（已安装版本沿用同名键，勿改键名）
+    @AppStorage("vimMode") private var isVimModeEnabled = true
 
+    /// 文件操作服务：无状态，可直接在后台任务中复用
     private let fsService = FileSystemService()
 
+    // MARK: - 生命周期
+
+    /// 关掉系统「按住显示重音字符」，让 Vim 的 hjkl 支持长按连续触发
     init() {
         // Vim 键位需要长按 hjkl 连续触发；系统默认的「按住显示重音字符」会吞掉字母键的自动重复。
         // 写在 registration 域：只作用于本进程、不落盘；须在 NSApplication 读取文本输入设置前完成。
@@ -69,9 +89,12 @@ struct BitXploreApp: App {
         }
     }
 
+    // MARK: - 面板与剪贴板操作
+
     /// 活动栏的模型引用（@Observable class：读写都直接作用于该实例，不再经数组整体写回）
     private var active: Pane { panes[activePane] }
 
+    /// 切换双栏（⌘D）：新开的右栏从当前目录出发
     private func toggleDualPane() {
         if isDualPane {
             isDualPane = false
@@ -109,20 +132,15 @@ struct BitXploreApp: App {
         }
     }
 
+    /// 从 resource bundle 设置 Dock 图标（bundle 名由 Package.swift 的 copy 规则决定，改名需同步）
     private func setAppIcon() {
         guard let bundleURL = Bundle.main.url(forResource: "BitXplore_BitXplore", withExtension: "bundle"),
-              let bundle = Bundle(url: bundleURL) else {
-            print("[BitXplore] 未找到资源 bundle")
-            return
-        }
-        guard let icnsURL = bundle.url(forResource: "AppIcon", withExtension: "icns") else {
-            print("[BitXplore] 未找到 AppIcon.icns")
-            return
-        }
-        let icon = NSImage(contentsOf: icnsURL)
-        NSApp.applicationIconImage = icon
-        print("[BitXplore] 图标已设置")
+              let bundle = Bundle(url: bundleURL),
+              let icnsURL = bundle.url(forResource: "AppIcon", withExtension: "icns") else { return }
+        NSApp.applicationIconImage = NSImage(contentsOf: icnsURL)
     }
+
+    // MARK: - 场景
 
     var body: some Scene {
         Window("BitXplore", id: "main") {
@@ -146,7 +164,7 @@ struct BitXploreApp: App {
                     paletteTrigger: paletteTrigger,
                     clipboardURLs: $clipboardURLs,
                     clipboardIsCut: $clipboardIsCut,
-                    showHiddenFiles: $showHiddenFiles,
+                    showHiddenFiles: $isShowingHiddenFiles,
                     fsService: fsService,
                     refreshTick: refreshTick,
                     onNewFolder: { active.newFolderTrigger += 1 }
@@ -198,12 +216,12 @@ struct BitXploreApp: App {
             }
 
             CommandGroup(after: .toolbar) {
-                Button(showHiddenFiles ? "隐藏隐藏项目" : "显示隐藏项目") {
-                    showHiddenFiles.toggle()
+                Button(isShowingHiddenFiles ? "隐藏隐藏项目" : "显示隐藏项目") {
+                    isShowingHiddenFiles.toggle()
                 }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
 
-                Toggle("Vim 键位", isOn: $vimMode)
+                Toggle("Vim 键位", isOn: $isVimModeEnabled)
 
                 Button(isDualPane ? "关闭双栏视图" : "双栏视图") {
                     toggleDualPane()

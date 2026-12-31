@@ -104,6 +104,19 @@ Not lazy about: understanding the problem (read it fully and trace the real flow
 - **零第三方依赖**：只用 Foundation / AppKit / SwiftUI / Observation / UniformTypeIdentifiers。
 - **中文优先**：界面文案、注释、README 与 docs 为中文；代码标识符与 commit message 为英文。
 
+### 代码规范
+
+零依赖、不引格式化器，风格靠约定守住：
+
+- **导入**：每模块一行，放文件最顶部，按模块名字母序排列（`AppKit` 在 `SwiftUI` 前，`Foundation` 在 `UniformTypeIdentifiers` 前），模块之间不空行；不用到的模块删掉。
+- **格式**：缩进 4 空格，LF 换行，行尾无空白，文件末尾单个换行符。单行尽量 ≤ 120 列；文档注释、长字符串字面量、SwiftUI 链式调用不强行折行。
+- **命名**：类型与协议 UpperCamelCase，成员与局部变量 lowerCamelCase；视图一律 `XxxView`；布尔用 `is`/`has`/`should` 前缀；缩写按词首大写（`currentURL`、`fileURL`）。
+- **注释**：声明用 `///` 写中文用途与约束（做了什么、为什么这样，不复述代码）；实现细节用 `//` 行内注释；大类型内部用 `// MARK: - 中文小节名` 分段，不写英文小节名。
+- **访问控制**：默认 `internal`；只在文件内使用的成员标 `private`；对外只读状态用 `private(set)`。
+- **类型**：UI 共享的 `@Observable` 类型标 `@MainActor`；模型值类型标 `Sendable`；不引入 ViewModel / ObservableObject 层。
+- **禁止**：注释掉的死代码、无引用的私有成员、`print` 调试输出（失败路径留一行诊断输出除外）、重复实现已有工具（文件操作先看 `FileSystemService`）。
+- **自检**：`scripts/<name>_check/` 一个目录一项检查（`run.sh` + `main.swift`），`main.swift` 顶部注释写明检查目标，统一用 `check(_:_:line:)` 断言且失败非零退出。
+
 ---
 
 ## 构建与自检命令

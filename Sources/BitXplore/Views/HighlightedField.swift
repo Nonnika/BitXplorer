@@ -1,16 +1,20 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
 /// 带语法高亮的单行输入框（命令面板与「神奇重命名」共用）。
 /// 使用原生 AppKit NSTextView，避免 SwiftUI TextEditor 在中文输入法组合态下重建富文本导致闪烁/丢字，
 /// 并由 NSTextInputContext 优先处理候选框期间的回车、Tab、方向键与 Esc。
 struct HighlightedField: NSViewRepresentable {
     @Binding var text: String
+    /// 空输入时的占位提示
     let prompt: String
+    /// 正文与着色共用字体，默认跟随系统正文字号
     var font: NSFont = .preferredFont(forTextStyle: .body)
+    /// 焦点状态由外部驱动，输入框只在拿到/失去第一响应者时回写
     @Binding var isFocused: Bool
     /// 把纯文本切成着色片段
     let tokens: (String) -> [CommandSyntax.Token]
+    /// 回车提交（输入法组合态下的回车由系统吃掉，不会走到这里）
     let onSubmit: () -> Void
     /// 有值时 Tab / Shift-Tab 切焦点而不插入制表符
     var onTab: (() -> Void)? = nil
@@ -18,6 +22,8 @@ struct HighlightedField: NSViewRepresentable {
     var onArrow: ((Int) -> Bool)? = nil
     /// 有值时按 Esc（非输入法组合态）调用
     var onCancel: (() -> Void)? = nil
+
+    // MARK: - NSViewRepresentable
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -59,7 +65,10 @@ struct HighlightedField: NSViewRepresentable {
         tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         tv.textContainer?.widthTracksTextView = false
         tv.textContainer?.heightTracksTextView = false
-        tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.textContainer?.containerSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
         tv.textContainer?.maximumNumberOfLines = 1
         tv.textContainer?.lineFragmentPadding = 2
         tv.textContainerInset = NSSize(width: 0, height: 2)
@@ -140,12 +149,16 @@ struct HighlightedField: NSViewRepresentable {
         return CGSize(width: width, height: Self.fieldHeight(for: font))
     }
 
-    static func fieldHeight(for font: NSFont) -> CGFloat {
+    // MARK: - 配色与尺寸
+
+    /// 按字体（含中文回退字体）的行高算出输入框高度，再加 4pt 上下留白
+    private static func fieldHeight(for font: NSFont) -> CGFloat {
         let lm = NSLayoutManager()
         let cjk = CTFontCreateForString(font, "中文" as CFString, CFRange(location: 0, length: 2)) as NSFont
         return ceil(max(lm.defaultLineHeight(for: font), lm.defaultLineHeight(for: cjk))) + 4
     }
 
+    /// 正文基础色：亮色近黑、暗色近白（不用系统标签色，避免被背景色二次处理）
     static func baseColor(dark: Bool) -> NSColor {
         let w: CGFloat = dark ? 0.94 : 0.10
         return NSColor(srgbRed: w, green: w, blue: w, alpha: 1)
@@ -166,6 +179,9 @@ struct HighlightedField: NSViewRepresentable {
         return NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
     }
 
+    // MARK: - Coordinator
+
+    /// 桥接 SwiftUI 状态与 NSTextView：持有回调、按 token 着色，并接管输入法组合态下的按键
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var getText: () -> String
@@ -178,6 +194,7 @@ struct HighlightedField: NSViewRepresentable {
         var onCancel: (() -> Void)?
         var font: NSFont
         var isDark = false
+        /// 上一次着色的纯文本，相同则跳过重复着色
         private var styled: String?
 
         init(
@@ -202,6 +219,7 @@ struct HighlightedField: NSViewRepresentable {
             self.font = font
         }
 
+        /// 应用正文色、插入点色、占位符色与输入法组合态样式（组合态带下划线）
         func applyAppearance(to textView: SingleLineTextView) {
             let base = HighlightedField.baseColor(dark: isDark)
             textView.textColor = base
@@ -216,6 +234,7 @@ struct HighlightedField: NSViewRepresentable {
             textView.needsDisplay = true
         }
 
+        /// 输入法组合态期间不同步，避免打断候选；组合结束时由 `onCompositionEnd` 再调一次
         func syncFromTextView(_ textView: SingleLineTextView, forceStyle: Bool = false) {
             guard !textView.hasMarkedText() else { return }
             var force = forceStyle
@@ -235,6 +254,7 @@ struct HighlightedField: NSViewRepresentable {
             }
         }
 
+        /// 按 token 给 textStorage 上色；token 下标是字符偏移，这里换算成 UTF-16 位置再写属性
         func applyStyling(to textView: SingleLineTextView, force: Bool = false) {
             guard !textView.hasMarkedText() else { return }
             let plain = textView.string
@@ -280,6 +300,7 @@ struct HighlightedField: NSViewRepresentable {
             syncFromTextView(tv)
         }
 
+        /// 接管导航键：回车提交、Tab 切焦点、上下键列表选行、Esc 取消；其余交回系统
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             switch commandSelector {
             case #selector(NSResponder.insertNewline(_:)),
@@ -307,6 +328,7 @@ struct HighlightedField: NSViewRepresentable {
     }
 }
 
+/// 单行输入框的滚动容器：宽度跟随内容增长，高度锁在可见区
 @MainActor
 final class SingleLineScrollView: NSScrollView {
     override func layout() {
@@ -323,18 +345,25 @@ final class SingleLineScrollView: NSScrollView {
     }
 }
 
+/// 单行 NSTextView：过滤换行与制表符、绘制占位符，并在焦点变化时回调 SwiftUI
 @MainActor
 final class SingleLineTextView: NSTextView {
     var placeholder = ""
     var placeholderColor: NSColor = .tertiaryLabelColor
+    /// 由 SwiftUI 侧的 `isFocused` 驱动，窗口出现时据此抢焦点
     var wantsFocus = false
     var onFocusChange: ((Bool) -> Void)?
+    /// 输入法组合结束时回调，让协调器补一次同步与着色
     var onCompositionEnd: (() -> Void)?
+    /// `insertText` 期间不再由 `unmarkText` 触发 `onCompositionEnd`，避免重复同步
     private var isInsertingText = false
 
+    /// 去掉换行与制表符（粘贴或输入法可能整段送进来）
     static func stripSingleLine(_ s: String) -> String {
         String(s.filter { !$0.isNewline && $0 != "\t" })
     }
+
+    // MARK: - 输入法兼容
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         let wasEmpty = self.string.isEmpty
@@ -374,6 +403,8 @@ final class SingleLineTextView: NSTextView {
         insertText(Self.stripSingleLine(raw), replacementRange: selectedRange())
     }
 
+    // MARK: - 占位符
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard string.isEmpty, !placeholder.isEmpty else { return }
@@ -395,6 +426,8 @@ final class SingleLineTextView: NSTextView {
         (placeholder as NSString).draw(in: rect, withAttributes: attrs)
     }
 
+    // MARK: - 焦点
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil && wantsFocus {
@@ -402,6 +435,7 @@ final class SingleLineTextView: NSTextView {
         }
     }
 
+    /// 延后到下一轮 runloop 抢焦点：SwiftUI 装配视图时窗口还没就绪
     func requestFocus() {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.wantsFocus, let w = self.window, w.firstResponder !== self else { return }

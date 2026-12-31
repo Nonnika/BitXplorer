@@ -1,10 +1,17 @@
-// 命令面板文件搜索自检：swiftc FileSearch.swift main.swift，见 run.sh
+// 命令面板文件搜索（FileSearch）自检：见 run.sh
 import Foundation
 
+/// 断言失败时打印原因并以非零码退出
 func check(_ ok: Bool, _ what: String, line: Int = #line) {
-    if !ok { print("FAIL line \(line): \(what)"); exit(1) }
+    if !ok {
+        print("FAIL line \(line): \(what)")
+        exit(1)
+    }
 }
+
+/// 解析查询串，语法有误时返回 nil
 func parse(_ s: String) -> FileSearch? { try? FileSearch.parse(s).get() }
+/// 把 URL 列表压成文件名集合，便于与期望结果比对
 func names(_ urls: [URL]) -> Set<String> { Set(urls.map(\.lastPathComponent)) }
 
 // 解析
@@ -29,12 +36,14 @@ check(m("a*b*c", "aXbYc") && !m("a*b*c", "acb"), "中间段按顺序")
 check(m("a*a", "aa") && !m("a*a", "a"), "首尾段不重叠")
 check(m("*", "anything"), "单个 *")
 check(m("a\\*b", "xa*by") && !m("a\\*b", "aXb"), "字面星号")
-check(m("$REGX(^img_\\d+)", "IMG_001.png") && !m("$REGX(^img_\\d+)", "my img_1"), "正则：不区分大小写、不自动锚定")
+check(m("$REGX(^img_\\d+)", "IMG_001.png") && !m("$REGX(^img_\\d+)", "my img_1"),
+      "正则：不区分大小写、不自动锚定")
 
 // 遍历：层级与类型
 let root = URL(fileURLWithPath: CommandLine.arguments[1])
 let all = parse("*")!
-check(names(all.find(in: root, limit: 99)) == ["top.md", "sub", "mid.md", "deep", "low.md", "App.app"], "默认全部层级，跳过隐藏与包内")
+check(names(all.find(in: root, limit: 99)) == ["top.md", "sub", "mid.md", "deep", "low.md", "App.app"],
+      "默认全部层级，跳过隐藏与包内")
 var d1 = all; d1.maxDepth = 1
 check(names(d1.find(in: root, limit: 99)) == ["top.md", "sub", "App.app"], "d:1 只看当前目录")
 check(names(parse("*.md/d:2")!.find(in: root, limit: 99)) == ["top.md", "mid.md"], "d:2")
@@ -50,7 +59,8 @@ check(names(parse("*.md")!.find(in: root, limit: 1)) == ["top.md"], "BFS 浅层�
 let i18nRoot = URL(fileURLWithPath: CommandLine.arguments[2])
 check(names(parse("测试")!.find(in: i18nRoot, limit: 99)) == ["测试文档.md"], "中文子串匹配")
 check(names(parse("测试*.md")!.find(in: i18nRoot, limit: 99)) == ["测试文档.md"], "中文通配匹配")
-check(names(parse("*.md")!.find(in: i18nRoot, limit: 99)) == ["README.md", "测试文档.md"], "ASCII 通配匹配中文文件名")
+check(names(parse("*.md")!.find(in: i18nRoot, limit: 99)) == ["README.md", "测试文档.md"],
+      "ASCII 通配匹配中文文件名")
 
 // 流式输出与 find 一致
 let streamQuery = parse("*.md")!
@@ -65,4 +75,5 @@ Task {
 }
 sem.wait()
 check(Set(streamed.map(\.standardizedFileURL.path)) == expectedStream, "stream 与 find 结果一致")
+
 print("search_check OK")

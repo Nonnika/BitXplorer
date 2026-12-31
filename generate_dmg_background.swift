@@ -5,6 +5,7 @@ import Cocoa
 let size = NSSize(width: 660, height: 400)
 let appCenterX: CGFloat = 170, applicationsCenterX: CGFloat = 490, iconCenterY: CGFloat = 190
 
+/// 按 scale 倍像素渲染一张背景图并写出 PNG
 func render(scale: Int, to url: URL) {
     let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil, pixelsWide: Int(size.width) * scale, pixelsHigh: Int(size.height) * scale,
@@ -55,11 +56,14 @@ func render(scale: Int, to url: URL) {
     // 底部提示
     let paragraph = NSMutableParagraphStyle()
     paragraph.alignment = .center
-    let hint = NSAttributedString(string: "将 BitXplore 拖到「应用程序」文件夹即可完成安装", attributes: [
-        .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-        .foregroundColor: NSColor(srgbRed: 0.35, green: 0.40, blue: 0.48, alpha: 1),
-        .paragraphStyle: paragraph,
-    ])
+    let hint = NSAttributedString(
+        string: "将 BitXplore 拖到「应用程序」文件夹即可完成安装",
+        attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+            .foregroundColor: NSColor(srgbRed: 0.35, green: 0.40, blue: 0.48, alpha: 1),
+            .paragraphStyle: paragraph,
+        ]
+    )
     // 文字绘制要求坐标系不翻转：临时翻回去画
     context.cgContext.saveGState()
     context.cgContext.translateBy(x: 0, y: size.height)
@@ -71,6 +75,7 @@ func render(scale: Int, to url: URL) {
     try! rep.representation(using: .png, properties: [:])!.write(to: url)
 }
 
+/// 输出目录取第 1 个参数，缺省写当前目录
 let dir = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ".")
 try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 render(scale: 1, to: dir.appendingPathComponent("background.png"))

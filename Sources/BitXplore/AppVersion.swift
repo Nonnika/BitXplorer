@@ -1,5 +1,3 @@
-import Foundation
-
 /// 应用版本号 — 唯一版本定义点
 enum AppVersion {
     /// 对外展示版本 (SemVer)，对应 CFBundleShortVersionString

@@ -1,9 +1,10 @@
-import Foundation
 import Compression
+import Foundation
 
 /// 只读浏览 zip：把 `/a/b.zip/sub/` 这种“穿过 zip 文件”的虚拟路径映射到包内条目。
 /// 直接解析中央目录（含 ZIP64），不解压整包；打开包内文件时只解出该条目到临时目录。
 enum ZipArchive {
+    /// 中央目录里的一条条目记录；字段均保持磁盘原始值，不预解码名字与时间
     struct Entry {
         let name: String
         let method: Int
@@ -18,6 +19,7 @@ enum ZipArchive {
         var date: Date? { ZipArchive.dosDate(time: dosTime, date: dosDate) }
     }
 
+    /// 解析/解压/写入过程中的失败原因；`writeFailed` 携带外部 zip 进程的退出码
     enum ZipError: Error, Equatable { case malformed, encrypted, unsupportedMethod(Int), writeFailed(Int32) }
 
     /// 中央目录解析结果缓存：按 (zip 路径, mtime, size) 失效
@@ -25,12 +27,14 @@ enum ZipArchive {
         let entries: [Entry]
         init(_ entries: [Entry]) { self.entries = entries }
     }
+
     // NSCache 本身线程安全；Swift 6 并发检查需要显式声明
     private nonisolated(unsafe) static let entriesCache: NSCache<NSString, EntriesBox> = {
         let cache = NSCache<NSString, EntriesBox>()
         cache.countLimit = 32
         return cache
     }()
+
     /// 已解出到临时目录的文件/目录：按 (zip 路径, mtime, size, inner) 复用
     private nonisolated(unsafe) static let extractCache: NSCache<NSString, NSURL> = {
         let cache = NSCache<NSString, NSURL>()
@@ -38,6 +42,7 @@ enum ZipArchive {
         return cache
     }()
 
+    /// 是否 .zip 扩展名（只按后缀判断，不检查文件是否存在）
     static func isZip(_ url: URL) -> Bool { url.pathExtension.lowercased() == "zip" }
 
     /// 路径中第一个真实存在的 .zip 文件及其包内路径（"" 表示 zip 根目录）；普通路径返回 nil
@@ -67,10 +72,16 @@ enum ZipArchive {
             let url = zip.appendingPathComponent(prefix + first, isDirectory: isDir)
             if isDir {
                 if children[first] == nil {
-                    children[first] = FileItem(url: url, isDirectory: true, size: nil, modificationDate: entry.date)
+                    children[first] = FileItem(url: url,
+                                               isDirectory: true,
+                                               size: nil,
+                                               modificationDate: entry.date)
                 }
             } else {
-                children[first] = FileItem(url: url, isDirectory: false, size: Int64(entry.size), modificationDate: entry.date)
+                children[first] = FileItem(url: url,
+                                           isDirectory: false,
+                                           size: Int64(entry.size),
+                                           modificationDate: entry.date)
             }
         }
         return Array(children.values)
@@ -114,7 +125,8 @@ enum ZipArchive {
             if entry.name.hasSuffix("/") {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
             } else {
-                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
                 try writeContents(of: entry, handle: handle, to: target)
             }
         }
@@ -134,7 +146,8 @@ enum ZipArchive {
     private static func pruneExtracted(keeping current: URL) {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("BitXplore-zip", isDirectory: true)
-        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey]) else { return }
+        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey])
+        else { return }
         let cutoff = Date(timeIntervalSinceNow: -24 * 3600)
         for dir in dirs where dir.path != current.path {
             let created = (try? dir.resourceValues(forKeys: [.creationDateKey]))?.creationDate
@@ -197,6 +210,7 @@ enum ZipArchive {
         }
     }
 
+    /// stored（不压缩）条目：按固定块从输入移到输出，不整块进内存
     private static func copyChunks(from input: FileHandle, count: Int, to output: FileHandle) throws {
         var remaining = count
         let chunkSize = 64 * 1024
@@ -210,15 +224,21 @@ enum ZipArchive {
     }
 
     /// deflate：Compression 的 ZLIB 即原始 DEFLATE；用 stream 边解边写盘，内存只占固定块
-    private static func inflate(from input: FileHandle, compressedSize: Int, expectedSize: Int, to output: FileHandle) throws {
+    private static func inflate(from input: FileHandle,
+                                compressedSize: Int,
+                                expectedSize: Int,
+                                to output: FileHandle) throws {
         let chunkSize = 64 * 1024
         let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
         let dummySrc = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
         defer { dummyDst.deallocate(); dummySrc.deallocate() }
-        var stream = compression_stream(dst_ptr: dummyDst, dst_size: 0, src_ptr: UnsafePointer(dummySrc), src_size: 0, state: nil)
-        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
-            throw ZipError.malformed
-        }
+        var stream = compression_stream(dst_ptr: dummyDst,
+                                        dst_size: 0,
+                                        src_ptr: UnsafePointer(dummySrc),
+                                        src_size: 0,
+                                        state: nil)
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK
+        else { throw ZipError.malformed }
         defer { compression_stream_destroy(&stream) }
 
         let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
@@ -244,7 +264,8 @@ enum ZipArchive {
             stream.dst_ptr = dstBuffer
             stream.dst_size = chunkSize
             let finalizing = remaining == 0 && stream.src_size == 0
-            let status = compression_stream_process(&stream, finalizing ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
+            let status = compression_stream_process(&stream,
+                                                     finalizing ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
             let produced = chunkSize - stream.dst_size
             if produced > 0 {
                 try output.write(contentsOf: Data(bytes: dstBuffer, count: produced))
@@ -270,6 +291,7 @@ enum ZipArchive {
 
     // MARK: - 中央目录解析（输入不可信：所有读取都做越界检查）
 
+    /// 读取整个包的条目表；结果按 zip 文件指纹缓存，供 list/extract 复用
     static func entries(of zip: URL) throws -> [Entry] {
         let key = fingerprint(of: zip).map { "\(zip.path)|\($0)" as NSString }
         if let key, let hit = entriesCache.object(forKey: key) { return hit.entries }
@@ -278,6 +300,7 @@ enum ZipArchive {
         return parsed
     }
 
+    /// 从 EOCD 反查中央目录并逐条解析（含 ZIP64 扩展字段），任何越界都抛 malformed
     private static func parseEntries(of zip: URL) throws -> [Entry] {
         let handle = try FileHandle(forReadingFrom: zip)
         defer { try? handle.close() }
@@ -288,7 +311,8 @@ enum ZipArchive {
         try handle.seek(toOffset: UInt64(fileSize - tailSize))
         let tail = try handle.read(upToCount: tailSize) ?? Data()
         guard tail.count >= 22,
-              let eocd = try stride(from: tail.count - 22, through: 0, by: -1).first(where: { try le(tail, $0, 4) == 0x06054b50 })
+              let eocd = try stride(from: tail.count - 22, through: 0, by: -1)
+              .first(where: { try le(tail, $0, 4) == 0x06054b50 })
         else { throw ZipError.malformed }
 
         var count = try le(tail, eocd + 10, 2)
@@ -371,12 +395,14 @@ enum ZipArchive {
             return String(decoding: data, as: UTF8.self)
         }
         for cf in [CFStringEncodings.GB_18030_2000, .dosLatinUS] {
-            let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(cf.rawValue)))
+            let cfEncoding = CFStringEncoding(cf.rawValue)
+            let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
             if let s = String(data: data, encoding: enc) { return s }
         }
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// DOS 日期时间（2 字节打包）转 Date；用当前日历，只用于列表展示
     private static func dosDate(time: Int, date: Int) -> Date? {
         DateComponents(calendar: .current,
                        year: (date >> 9) + 1980, month: (date >> 5) & 0xF, day: date & 0x1F,

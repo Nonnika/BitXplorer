@@ -4,6 +4,7 @@ import SwiftUI
 struct SidebarTreeView: View {
     let roots: [TreeNode]
     @Binding var currentURL: URL
+    /// 用户选中某个节点时回调其 URL
     let onSelect: (URL) -> Void
 
     @AppStorage(SidebarFavorite.storageKey) private var favoritesData = Data()
@@ -15,8 +16,12 @@ struct SidebarTreeView: View {
     /// 快速访问重建代次：旧的异步重建结果不能覆盖新的
     @State private var favoritesRebuildToken = 0
 
+    /// 解码后的快速访问记录（持久化为 JSON）
     private var favorites: [SidebarFavorite] { SidebarFavorite.decode(favoritesData) }
+    /// 选中查找的范围：快速访问在前，位置在后
     private var allNodes: [TreeNode] { favoriteNodes + roots }
+
+    // MARK: - 侧栏内容
 
     var body: some View {
         List(selection: $selection) {
@@ -88,6 +93,9 @@ struct SidebarTreeView: View {
         }
     }
 
+    // MARK: - 行渲染
+
+    /// 单行内容：图标 + 名称，加载中与 iCloud 额外挂状态图标
     private func row(_ node: TreeNode) -> some View {
         HStack(spacing: 6) {
             Label(node.name, systemImage: node.symbolName)
@@ -105,6 +113,8 @@ struct SidebarTreeView: View {
             }
         }
     }
+
+    // MARK: - 快速访问
 
     /// 快速访问是扁平列表，不加载子目录；已不存在的文件夹不显示（记录保留，恢复后重新出现）
     /// 磁盘探测放到后台，避免在 onAppear / favorites 变化时阻塞主线程
@@ -130,10 +140,14 @@ struct SidebarTreeView: View {
         }
     }
 
+    /// 从快速访问里移除一条记录（磁盘上的文件夹不动）
     private func removeFavorite(_ path: String) {
         favoritesData = SidebarFavorite.encode(favorites.filter { $0.path != path })
     }
 
+    // MARK: - 选中同步
+
+    /// 当前目录变化时把侧栏选中项对齐到对应节点（找不到就清空选中）
     private func syncSelectionFromCurrentURL() {
         let targetPath = currentURL.standardizedFileURL.path
         if let currentID = selection,
@@ -144,6 +158,7 @@ struct SidebarTreeView: View {
         selection = findNode(matchingPath: targetPath, in: allNodes)?.id
     }
 
+    /// 按节点 id 递归查找（含未展开的子树）
     private func findNode(id: TreeNode.ID, in nodes: [TreeNode]) -> TreeNode? {
         for node in nodes {
             if node.id == id {
@@ -157,6 +172,7 @@ struct SidebarTreeView: View {
         return nil
     }
 
+    /// 按标准化路径递归查找（含未展开的子树）
     private func findNode(matchingPath path: String, in nodes: [TreeNode]) -> TreeNode? {
         for node in nodes {
             if node.url.standardizedFileURL.path == path {
@@ -173,12 +189,15 @@ struct SidebarTreeView: View {
 
 /// 快速访问图标选择：常用 SF Symbols 网格，也可直接输入任意符号名
 private struct SymbolPicker: View {
+    /// 进入面板时高亮的当前符号
     let current: String
+    /// 选中符号名后回调，由调用方写回快速访问记录
     let onPick: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var customName = ""
 
+    /// 网格里预置的常用符号
     private static let symbols = [
         "folder", "folder.fill", "house", "desktopcomputer", "menubar.dock.rectangle", "doc", "doc.text",
         "arrow.down.circle", "photo", "film", "music.note", "book", "books.vertical", "briefcase",
@@ -188,6 +207,7 @@ private struct SymbolPicker: View {
         "externaldrive", "lock", "person", "person.2", "cart", "gearshape", "puzzlepiece", "leaf", "sparkles",
     ]
 
+    /// 手输的符号名能在系统里取到才允许使用
     private var customIsValid: Bool {
         NSImage(systemSymbolName: customName.trimmingCharacters(in: .whitespaces), accessibilityDescription: nil) != nil
     }
@@ -235,6 +255,7 @@ private struct SymbolPicker: View {
         .frame(width: 360)
     }
 
+    /// 回传选中的符号名并关闭面板
     private func pick(_ symbol: String) {
         onPick(symbol.trimmingCharacters(in: .whitespaces))
         dismiss()

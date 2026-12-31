@@ -1,8 +1,10 @@
 import Cocoa
 import Foundation
 
-/// 用代码生成 BitXplore 应用图标 — 极简原生 macOS 蓝色文件夹（Apple Files 风格）
+/// 用代码绘制 BitXplore 应用图标：`swift generate_icon.swift <输出目录>`，
+/// 产出 10 张 iconset PNG（极简原生 macOS 蓝色文件夹，Apple Files 风格）。
 
+/// 各尺寸下图形占画布的比例：小图标放大图形，避免细节被像素吃掉
 func artworkFraction(for size: CGFloat) -> CGFloat {
     switch size {
     case ..<24: return 1.0
@@ -12,10 +14,12 @@ func artworkFraction(for size: CGFloat) -> CGFloat {
     }
 }
 
+/// 用 sRGB 0–255 分量构造 CGColor
 func srgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGColor {
     CGColor(srgbRed: r / 255.0, green: g / 255.0, blue: b / 255.0, alpha: a)
 }
 
+/// 按给定颜色与位置构造 sRGB 渐变
 func makeGradient(_ colors: [CGColor], locations: [CGFloat]) -> CGGradient {
     CGGradient(
         colorsSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -24,6 +28,7 @@ func makeGradient(_ colors: [CGColor], locations: [CGFloat]) -> CGGradient {
     )!
 }
 
+/// 超椭圆（squircle）路径：贴近 macOS 图标的圆角轮廓，采样成折线
 func squirclePath(in rect: CGRect, exponent: CGFloat = 5.0, samples: Int = 180) -> CGPath {
     let path = CGMutablePath()
     let cx = rect.midX, cy = rect.midY
@@ -41,6 +46,7 @@ func squirclePath(in rect: CGRect, exponent: CGFloat = 5.0, samples: Int = 180) 
     return path
 }
 
+/// 文件夹背板（带左上的标签凸起）路径，A 为图形边长
 func folderBackPath(x0: CGFloat, y0: CGFloat, A: CGFloat) -> CGPath {
     let left = x0 + 0.145 * A, right = x0 + 0.855 * A
     let bottom = y0 + 0.22 * A, shoulderY = y0 + 0.715 * A, tabTop = y0 + 0.79 * A
@@ -63,6 +69,7 @@ func folderBackPath(x0: CGFloat, y0: CGFloat, A: CGFloat) -> CGPath {
     return path
 }
 
+/// 渲染一张 size×size 的图标位图：白色圆角底板 + 蓝色文件夹（背板与前板）
 func generateAppIcon(size: CGFloat) -> NSBitmapImageRep {
     let pixelSize = Int(size)
     let rep = NSBitmapImageRep(
@@ -86,7 +93,8 @@ func generateAppIcon(size: CGFloat) -> NSBitmapImageRep {
     // 1. 外投影 + 纯白微渐变圆角底板
     if size >= 64 {
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -size * 0.018), blur: size * 0.04, color: CGColor(gray: 0, alpha: 0.24))
+        ctx.setShadow(offset: CGSize(width: 0, height: -size * 0.018), blur: size * 0.04,
+                      color: CGColor(gray: 0, alpha: 0.24))
         ctx.addPath(squircle)
         ctx.setFillColor(srgb(255, 255, 255))
         ctx.fillPath()
@@ -115,7 +123,8 @@ func generateAppIcon(size: CGFloat) -> NSBitmapImageRep {
     ctx.addPath(backPath)
     ctx.clip()
     let backGrad = makeGradient([srgb(87, 193, 250), srgb(137, 218, 255)], locations: [0.0, 1.0])
-    ctx.drawLinearGradient(backGrad, start: CGPoint(x: x0, y: y0 + 0.22 * A), end: CGPoint(x: x0, y: y0 + 0.79 * A), options: [])
+    ctx.drawLinearGradient(backGrad, start: CGPoint(x: x0, y: y0 + 0.22 * A),
+                           end: CGPoint(x: x0, y: y0 + 0.79 * A), options: [])
     ctx.restoreGState()
 
     let frontRect = CGRect(x: x0 + 0.145 * A, y: y0 + 0.22 * A, width: 0.71 * A, height: 0.45 * A)
@@ -131,11 +140,14 @@ func generateAppIcon(size: CGFloat) -> NSBitmapImageRep {
     ctx.saveGState()
     ctx.addPath(frontPath)
     ctx.clip()
-    let frontGrad = makeGradient([srgb(39, 157, 242), srgb(74, 187, 249), srgb(110, 208, 255)], locations: [0.0, 0.55, 1.0])
-    ctx.drawLinearGradient(frontGrad, start: CGPoint(x: x0, y: frontRect.minY), end: CGPoint(x: x0, y: frontRect.maxY), options: [])
+    let frontGrad = makeGradient([srgb(39, 157, 242), srgb(74, 187, 249), srgb(110, 208, 255)],
+                                 locations: [0.0, 0.55, 1.0])
+    ctx.drawLinearGradient(frontGrad, start: CGPoint(x: x0, y: frontRect.minY),
+                           end: CGPoint(x: x0, y: frontRect.maxY), options: [])
 
     let topSheen = makeGradient([CGColor(gray: 1, alpha: 0.0), CGColor(gray: 1, alpha: 0.35)], locations: [0.0, 1.0])
-    ctx.drawLinearGradient(topSheen, start: CGPoint(x: x0, y: frontRect.maxY - frontRect.height * 0.06), end: CGPoint(x: x0, y: frontRect.maxY), options: [])
+    ctx.drawLinearGradient(topSheen, start: CGPoint(x: x0, y: frontRect.maxY - frontRect.height * 0.06),
+                           end: CGPoint(x: x0, y: frontRect.maxY), options: [])
     ctx.restoreGState()
 
     // 3. Squircle 极细内描边，保持浅色背景下的边界清晰度
@@ -149,6 +161,7 @@ func generateAppIcon(size: CGFloat) -> NSBitmapImageRep {
     return rep
 }
 
+/// 各尺寸对应的 iconset 文件名（1x 与 @2x 成对）
 let sizes: [(CGFloat, String)] = [
     (16, "icon_16x16"), (32, "icon_16x16@2x"),
     (32, "icon_32x32"), (64, "icon_32x32@2x"),

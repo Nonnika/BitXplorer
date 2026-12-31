@@ -3,40 +3,61 @@ import SwiftUI
 /// 命令面板（⌘⌥P / Vim `:`）：`>> <路径>` 回车前往；`/名称[/范围][/类型]` 在当前目录下搜索（语法见 FileSearch）；
 /// `%s/路径/目标/替换` 批量替换文件名中的文字即改名（语法见 TextReplace），先预览，回车执行
 struct CommandPalette: View {
+    /// 面板显隐；回车执行完或按 Esc 时置 false
     @Binding var isPresented: Bool
     /// 相对路径与文件搜索的基准目录（活动栏当前目录）
     let currentURL: URL
     /// 打开时预填的内容（`/` 直接进入文件搜索）
     var initialText = ""
+    /// 确认路径或选中搜索结果后回调目标 URL
     let onOpen: (URL) -> Void
 
+    // MARK: - 状态
+
     @State private var text = ""
-    @State private var focused = true
+    /// 输入框焦点：面板一出现就抢焦点
+    @State private var isFocused = true
     @State private var matches: [URL] = []
     @State private var highlighted = 0
-    @State private var searching = false
+    /// 搜索或改名预览是否进行中（决定提示文案，并挡住重复提交）
+    @State private var isSearching = false
     /// 批量改名：预览（或执行后）的结果、执行出错信息、是否已执行
     @State private var changes: [TextReplace.Change] = []
     @State private var replaceIssue: String?
-    @State private var replaced = false
+    @State private var hasReplaced = false
     /// 一次输入解析的全部结果：text 变化时算一次，body 反复求值不再重复 parse / 编译正则
     @State private var parsed = PaletteInput()
 
+    /// 搜索结果上限：只展示前 N 条，避免大目录全量渲染
     private nonisolated static let maxMatches = 50
 
+    // MARK: - 派生解析结果
+
+    /// 去空白后的全部输入，空则整个提示区不显示
     private var trimmed: String { parsed.trimmed }
+    /// `>>` 后的目标路径（尚未解析成 URL）
     private var targetPath: String? { parsed.targetPath }
+    /// 目标路径解析出的 URL，解析不出则为 nil
     private var resolved: URL? { parsed.resolved }
+    /// 文件搜索的解析结果（含语法错误）
     private var query: Result<FileSearch, FileSearch.ParseError>? { parsed.query }
+    /// 批量改名的解析结果（含语法错误）
     private var replace: Result<TextReplace, TextReplace.ParseError>? { parsed.replace }
+    /// 语法合法、可执行的改名操作
     private var replaceOp: TextReplace? { parsed.replaceOp }
+    /// 语法合法、可执行的搜索条件
     private var search: FileSearch? { parsed.search }
+
+    // MARK: - 输入解析
+
     /// `>> <路径>` 提取目标路径（不含前缀 `>>` 与两侧空白）
     nonisolated static func goPath(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix(">>") else { return nil }
         return trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
     }
+
+    /// `/…` 解析为文件搜索条件（去掉前导 `/`）；不是搜索语法时返回 nil
     nonisolated static func searchQuery(_ text: String) -> Result<FileSearch, FileSearch.ParseError>? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("/") else { return nil }
@@ -52,21 +73,25 @@ struct CommandPalette: View {
             throw .invalid(error.message)
         case nil:
             let path = goPath(from: command) ?? command
-            guard let url = FileSystemService.resolve(path, relativeTo: base) else { throw .invalid("找不到「\(command)」") }
+            guard let url = FileSystemService.resolve(path, relativeTo: base) else {
+                throw .invalid("找不到「\(command)」")
+            }
             return [url]
         }
     }
 
+    // MARK: - 界面
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: replace != nil ? "arrow.left.arrow.right" : query != nil ? "magnifyingglass" : targetPath != nil ? "arrow.right.circle" : "command")
+                Image(systemName: inputIconName)
                     .foregroundStyle(.secondary)
                 HighlightedField(
                     text: $text,
                     prompt: "轻触输入",
                     font: .preferredFont(forTextStyle: .title3),
-                    isFocused: $focused,
+                    isFocused: $isFocused,
                     tokens: { CommandSyntax.tokens($0) },
                     onSubmit: submit,
                     onArrow: { delta in
@@ -100,7 +125,7 @@ struct CommandPalette: View {
         .shadow(color: .black.opacity(0.15), radius: 20, y: 8)
         .onAppear {
             text = initialText
-            focused = true
+            isFocused = true
             parsed = PaletteInput(text: text, base: currentURL)
         }
         .onExitCommand { isPresented = false }
@@ -114,6 +139,15 @@ struct CommandPalette: View {
         .task(id: replaceOp) { await runPreview() }
     }
 
+    /// 输入框左侧图标：按当前输入属于改名 / 搜索 / 前往 / 普通指令切换
+    private var inputIconName: String {
+        if replace != nil { return "arrow.left.arrow.right" }
+        if query != nil { return "magnifyingglass" }
+        if targetPath != nil { return "arrow.right.circle" }
+        return "command"
+    }
+
+    /// 搜索结果列表，选中项自动滚入可视区
     private var results: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -136,16 +170,24 @@ struct CommandPalette: View {
         }
     }
 
+    /// 改名结果列表：未执行时显示预览与冲突原因，已执行时显示改名后的名称
     private var changeList: some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 VStack(spacing: 2) {
                     ForEach(changes, id: \.url) { change in
-                        if replaced, change.problem == nil {
-                            resultRow(change.url.deletingLastPathComponent().appendingPathComponent(change.newName),
-                                      isHighlighted: false, detail: "已改名")
+                        if hasReplaced, change.problem == nil {
+                            resultRow(
+                                change.url.deletingLastPathComponent().appendingPathComponent(change.newName),
+                                isHighlighted: false,
+                                detail: "已改名"
+                            )
                         } else {
-                            resultRow(change.url, isHighlighted: false, detail: change.problem ?? "→ \(change.newName)")
+                            resultRow(
+                                change.url,
+                                isHighlighted: false,
+                                detail: change.problem ?? "→ \(change.newName)"
+                            )
                         }
                     }
                 }
@@ -160,14 +202,17 @@ struct CommandPalette: View {
         }
     }
 
+    /// 改名列表底部的状态行
     private var replaceSummary: String {
         let skipped = changes.count { $0.problem != nil }
         let ok = changes.count - skipped
         let skipNote = skipped == 0 ? "" : "，\(skipped) 个跳过"
-        if !replaced { return searching ? "正在改名…" : ok == 0 ? "没有可改名的文件" : "回车重命名 \(ok) 个文件\(skipNote)" }
-        return "已重命名 \(ok) 个文件\(skipNote)，回车关闭"
+        if hasReplaced { return "已重命名 \(ok) 个文件\(skipNote)，回车关闭" }
+        if isSearching { return "正在改名…" }
+        return ok == 0 ? "没有可改名的文件" : "回车重命名 \(ok) 个文件\(skipNote)"
     }
 
+    /// 单条结果的通用行：文件图标 + 名称 + 相对路径，右侧可挂一段说明
     private func resultRow(_ url: URL, isHighlighted: Bool, detail: String? = nil) -> some View {
         HStack(spacing: 8) {
             Image(nsImage: IconCache.icon(path: url.path, fileExtension: url.pathExtension))
@@ -205,6 +250,7 @@ struct CommandPalette: View {
         return rest.isEmpty ? "当前目录" : String(rest)
     }
 
+    /// 结果区为空时的提示：语法说明、解析/执行错误，或前往路径的预览
     @ViewBuilder
     private var hint: some View {
         if let replace {
@@ -224,7 +270,7 @@ struct CommandPalette: View {
                     Label(replaceIssue, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.secondary)
                 } else {
-                    Text(searching ? "正在查找…" : "文件名中没有要替换的文字")
+                    Text(isSearching ? "正在查找…" : "文件名中没有要替换的文字")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -241,7 +287,7 @@ struct CommandPalette: View {
                 }
                 .foregroundStyle(.secondary)
             case .success:
-                Text(searching ? "正在搜索…" : "没有找到匹配的项目")
+                Text(isSearching ? "正在搜索…" : "没有找到匹配的项目")
                     .foregroundStyle(.secondary)
             }
         } else if let path = targetPath {
@@ -280,6 +326,8 @@ struct CommandPalette: View {
         }
     }
 
+    // MARK: - 搜索与改名
+
     /// 输入变化即取消上一轮；停顿 80ms 后流式接收结果
     private func runSearch() async {
         highlighted = 0
@@ -287,8 +335,8 @@ struct CommandPalette: View {
             matches = []
             return
         }
-        searching = true
-        defer { searching = false }
+        isSearching = true
+        defer { isSearching = false }
         try? await Task.sleep(for: .milliseconds(80))
         guard !Task.isCancelled else { return }
         matches = []
@@ -304,10 +352,10 @@ struct CommandPalette: View {
     private func runPreview() async {
         changes = []
         replaceIssue = nil
-        replaced = false
+        hasReplaced = false
         guard let op = replaceOp else { return }
-        searching = true
-        defer { searching = false }
+        isSearching = true
+        defer { isSearching = false }
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled else { return }
         let worker = performReplace(op, write: false)
@@ -316,16 +364,24 @@ struct CommandPalette: View {
         show(result)
     }
 
-    private func performReplace(_ op: TextReplace, write: Bool) -> Task<Result<[TextReplace.Change], TextReplace.ParseError>, Never> {
+    /// 在后台线程跑改名；`write = false` 只出预览，`true` 才真正落盘
+    private func performReplace(
+        _ op: TextReplace,
+        write: Bool
+    ) -> Task<Result<[TextReplace.Change], TextReplace.ParseError>, Never> {
         let base = currentURL
         return Task.detached(priority: .userInitiated) {
             Result { () throws(TextReplace.ParseError) in
-                try op.run(write: write, command: { cmd throws(TextReplace.ParseError) in try Self.files(for: cmd, base: base) },
-                           resolve: { FileSystemService.resolve($0, relativeTo: base) })
+                try op.run(
+                    write: write,
+                    command: { cmd throws(TextReplace.ParseError) in try Self.files(for: cmd, base: base) },
+                    resolve: { FileSystemService.resolve($0, relativeTo: base) }
+                )
             }
         }
     }
 
+    /// 把改名结果落到状态里：成功写列表，失败写错误信息
     private func show(_ result: Result<[TextReplace.Change], TextReplace.ParseError>) {
         switch result {
         case .success(let found): changes = found
@@ -333,21 +389,22 @@ struct CommandPalette: View {
         }
     }
 
+    /// 回车：改名模式执行改名（改完再回车关闭）、搜索模式打开命中项、否则前往路径
     private func submit() {
         if replace != nil {
-            if replaced {
+            if hasReplaced {
                 isPresented = false
                 return
             }
-            guard let op = replaceOp, changes.contains(where: { $0.problem == nil }), !searching else {
+            guard let op = replaceOp, changes.contains(where: { $0.problem == nil }), !isSearching else {
                 NSSound.beep()
                 return
             }
-            searching = true
+            isSearching = true
             Task {
                 let result = await performReplace(op, write: true).value
-                searching = false
-                replaced = true
+                isSearching = false
+                hasReplaced = true
                 show(result)
             }
             return
@@ -380,8 +437,10 @@ private struct PaletteInput: Equatable {
     var targetPath: String?
     var resolved: URL?
 
+    /// 空的初始解析结果（面板尚未输入任何内容）
     init() {}
 
+    /// 一次性解析输入：搜索条件、改名操作与目标路径各自独立，可同时存在
     init(text: String, base: URL) {
         trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         query = CommandPalette.searchQuery(text)

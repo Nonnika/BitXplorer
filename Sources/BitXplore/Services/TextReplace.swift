@@ -9,7 +9,10 @@ import Foundation
 ///   二者只用于目标，可与文字、变量混用，如 `IMG_$REGX(\d+)`。替换文本按字面插入（不支持 $1 分组引用）
 /// - 改名后与已有文件或同批其他文件重名、名称不合法时跳过该文件，不覆盖
 struct TextReplace: Hashable, Sendable {
-    enum Piece: Hashable, Sendable { case text(String), fileName, suffix, dateTime(String), command(String), wildcard, regex(String) }
+    /// 字段被切成的片段：字面文字、变量、通配与正则
+    enum Piece: Hashable, Sendable {
+        case text(String), fileName, suffix, dateTime(String), command(String), wildcard, regex(String)
+    }
 
     enum ParseError: Error, Hashable {
         /// 还没输完（字段不足、括号未闭合、变量名打了一半），显示语法提示而非报错
@@ -26,7 +29,10 @@ struct TextReplace: Hashable, Sendable {
 
     let paths: [Piece], target: [Piece], replacement: [Piece]
 
+    /// 已知变量名：输入到一半（`$FILE`）时据此判断「还没输完」而非报错
     private static let variables = ["FILENAME", "SUFFIX", "DATETIME", "REGX"]
+
+    // MARK: - 解析
 
     /// 解析 `%s/` 之后的部分
     static func parse(_ input: some StringProtocol) -> Result<TextReplace, ParseError> {
@@ -60,6 +66,7 @@ struct TextReplace: Hashable, Sendable {
         }
     }
 
+    /// 三段都切好后的最后一道检查：变量、正则能出现在哪个字段，正则能不能编译
     private static func make(paths: [Piece], target: [Piece], replacement: [Piece]) throws(ParseError) -> TextReplace {
         guard !target.isEmpty else { throw .invalid("要替换的文本不能为空") }
         if (target + replacement).contains(where: \.isCommand) { throw .invalid("$(命令) 只能用于路径字段") }
@@ -73,7 +80,9 @@ struct TextReplace: Hashable, Sendable {
     }
 
     /// 读一个字段到未转义、不在括号里的 `/`；返回是否还有下一字段
-    private static func readField(_ s: inout Substring, splitsOnSlash: Bool = true) throws(ParseError) -> ([Piece], Bool) {
+    private static func readField(
+        _ s: inout Substring, splitsOnSlash: Bool = true
+    ) throws(ParseError) -> ([Piece], Bool) {
         var pieces: [Piece] = []
         var text = ""
         while let ch = s.popFirst() {
@@ -135,11 +144,15 @@ struct TextReplace: Hashable, Sendable {
         throw .incomplete
     }
 
-    static func expand(_ pieces: [Piece], fileName: String, now: Date) -> String {
+    // MARK: - 展开与匹配
+
+    /// 把片段展开成字符串：变量换成当前值，通配与正则按字面（只有目标里的 `*` 才是通配）
+    private static func expand(_ pieces: [Piece], fileName: String, now: Date) -> String {
         expand(pieces, fileName: fileName, now: now,
                components: Calendar.current.dateComponents([.year, .month, .day], from: now))
     }
 
+    /// 同上，`components` 由调用方算好复用，省得每个文件都查一遍日历
     private static func expand(_ pieces: [Piece], fileName: String, now: Date, components: DateComponents) -> String {
         pieces.map { piece in
             switch piece {
@@ -155,7 +168,7 @@ struct TextReplace: Hashable, Sendable {
     }
 
     /// 目标对应的正则：文字与变量转义，`*` 为 `.*`，`$REGX(…)` 原样嵌入
-    func targetPattern(fileName: String, now: Date) -> String {
+    private func targetPattern(fileName: String, now: Date) -> String {
         targetPattern(fileName: fileName, now: now,
                       components: Calendar.current.dateComponents([.year, .month, .day], from: now))
     }
@@ -165,7 +178,9 @@ struct TextReplace: Hashable, Sendable {
             switch piece {
             case .wildcard: ".*"
             case .regex(let pattern): "(?:\(pattern))"
-            default: NSRegularExpression.escapedPattern(for: Self.expand([piece], fileName: fileName, now: now, components: components))
+            default: NSRegularExpression.escapedPattern(
+                for: Self.expand([piece], fileName: fileName, now: now, components: components)
+            )
             }
         }.joined()
     }
@@ -173,14 +188,19 @@ struct TextReplace: Hashable, Sendable {
     /// 把文件名中所有非空匹配换成替换文本（字面插入）；跳过空匹配，否则 `*` 会在末尾再匹配一次空串
     func newName(for name: String, now: Date) -> String {
         let components = Calendar.current.dateComponents([.year, .month, .day], from: now)
-        guard let regex = try? NSRegularExpression(pattern: targetPattern(fileName: name, now: now, components: components)) else { return name }
+        let pattern = targetPattern(fileName: name, now: now, components: components)
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return name }
         return newName(for: name, now: now, regex: regex, components: components)
     }
 
-    private func newName(for name: String, now: Date, regex: NSRegularExpression, components: DateComponents) -> String {
+    /// 同上，正则由调用方给出（整批无 `$FILENAME` / `$SUFFIX` 时只需编译一次）
+    private func newName(
+        for name: String, now: Date, regex: NSRegularExpression, components: DateComponents
+    ) -> String {
         let replacement = Self.expand(self.replacement, fileName: name, now: now, components: components)
         var out = "", last = name.startIndex
-        for match in regex.matches(in: name, range: NSRange(name.startIndex..., in: name)) where match.range.length > 0 {
+        let matches = regex.matches(in: name, range: NSRange(name.startIndex..., in: name))
+        for match in matches where match.range.length > 0 {
             guard let range = Range(match.range, in: name) else { continue }
             out += name[last..<range.lowerBound] + replacement
             last = range.upperBound
@@ -188,6 +208,7 @@ struct TextReplace: Hashable, Sendable {
         return out + name[last...]
     }
 
+    /// `$DATETIME(格式)` 的日期格式化：`yy` 为 2005、单个 `y` 为 05；`mm`/`dd` 补零，单个 `m`/`d` 不补零；`\x` 输出字面 x
     static func format(_ date: Date, _ pattern: String) -> String {
         format(date, pattern, components: Calendar.current.dateComponents([.year, .month, .day], from: date))
     }
@@ -203,16 +224,18 @@ struct TextReplace: Hashable, Sendable {
             }
             let run = rest.prefix { $0 == ch }
             rest.removeFirst(run.count)
-            let full = run.count > 1
+            let isDoubled = run.count > 1
             switch ch.lowercased() {
-            case "y": out += full ? String(year) : String(format: "%02d", year % 100)
-            case "m": out += full ? String(format: "%02d", month) : String(month)
-            case "d": out += full ? String(format: "%02d", day) : String(day)
+            case "y": out += isDoubled ? String(year) : String(format: "%02d", year % 100)
+            case "m": out += isDoubled ? String(format: "%02d", month) : String(month)
+            case "d": out += isDoubled ? String(format: "%02d", day) : String(day)
             default: out += run
             }
         }
         return out
     }
+
+    // MARK: - 改名
 
     /// 列出每个文件的新名字，`write` 为真时同时改名。
     /// `command` 执行 `$(…)` 内的面板命令，`resolve` 解析普通路径。改名时重新检查重名，预览后新出现的同名文件不会被覆盖
@@ -273,10 +296,13 @@ struct TextReplace: Hashable, Sendable {
         return changes
     }
 
+    /// 路径是文件夹时跳过（只改文件）
     private static func isFolder(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
     }
 }
+
+// MARK: - 片段判断与提示文案
 
 private extension TextReplace.Piece {
     var isCommand: Bool { if case .command = self { true } else { false } }

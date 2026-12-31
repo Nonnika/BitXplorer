@@ -13,9 +13,12 @@ final class TreeNode: Identifiable {
     /// 位于 iCloud 云盘（含开启了「桌面与文稿」同步的文件夹），侧边栏右侧显示云标
     private(set) var isICloud: Bool
 
-    var children: [TreeNode]?
-    var isLoading = false
-    private(set) var hasLoadedChildren = false
+    /// 子节点；nil 表示还没加载（或加载后为空目录）
+    private(set) var children: [TreeNode]?
+    /// 后台加载进行中，视图据此显示加载指示器
+    private(set) var isLoading = false
+    /// 已尝试加载过子节点，避免每次展开都重新扫目录
+    private var hasLoadedChildren = false
 
     init(
         url: URL,
@@ -29,9 +32,10 @@ final class TreeNode: Identifiable {
         self.symbolName = symbolName
         self.isDirectory = isDirectory
         // 默认只用路径判断，避免每个节点在主线程初始化时同步查磁盘；准确值在 loadChildren 后台任务里补上
-        self.isICloud = isICloud ?? url.path.contains("/Library/Mobile Documents/")
+        self.isICloud = isICloud ?? TreeNode.isICloudPath(url)
     }
 
+    /// 后台扫描子目录（仅目录且只扫一次），顺带用磁盘查询校准自己的 iCloud 标记
     func loadChildren() async {
         guard isDirectory, !hasLoadedChildren, !isLoading else { return }
         isLoading = true
@@ -52,13 +56,14 @@ final class TreeNode: Identifiable {
                 guard !url.lastPathComponent.hasPrefix(".") else { continue }
                 guard let values = try? url.resourceValues(forKeys: Set(keys)),
                       (values.isDirectory ?? false), !(values.isPackage ?? false) else { continue }
-                children.append((url, values.isUbiquitousItem == true || url.path.contains("/Library/Mobile Documents/")))
+                let isICloud = values.isUbiquitousItem == true || TreeNode.isICloudPath(url)
+                children.append((url, isICloud))
             }
             children.sort {
                 $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
             }
             let ownICloud = (try? targetURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
-                || targetURL.path.contains("/Library/Mobile Documents/")
+                || TreeNode.isICloudPath(targetURL)
             return (children, ownICloud)
         }.value
 
@@ -68,6 +73,7 @@ final class TreeNode: Identifiable {
         hasLoadedChildren = true
     }
 
+    /// 侧边栏的四个默认根节点：个人目录、应用程序、用户、磁盘根
     static func defaultRoots() -> [TreeNode] {
         [
             TreeNode(
@@ -92,13 +98,19 @@ final class TreeNode: Identifiable {
             ),
         ]
     }
+
+    /// iCloud 云盘路径判定：云盘内的项目都落在 `~/Library/Mobile Documents/` 下
+    private nonisolated static func isICloudPath(_ url: URL) -> Bool {
+        url.path.contains("/Library/Mobile Documents/")
+    }
 }
 
 /// 侧边栏「快速访问」条目（用户可增删、排序、换图标），以 JSON 存在 @AppStorage
-struct SidebarFavorite: Codable, Hashable {
+struct SidebarFavorite: Codable, Hashable, Sendable {
     var path: String
     var symbol: String
 
+    /// @AppStorage 键名
     static let storageKey = "sidebarFavorites"
 
     /// 从未保存过（空数据）时的默认条目，同 Finder
@@ -106,10 +118,12 @@ struct SidebarFavorite: Codable, Hashable {
         .sorted { $0.key < $1.key }
         .map { SidebarFavorite(path: NSHomeDirectory() + "/" + $0.key, symbol: $0.value) }
 
+    /// 解码存盘的条目；空数据或解析失败时回落到 `defaults`
     static func decode(_ data: Data) -> [SidebarFavorite] {
         data.isEmpty ? defaults : (try? JSONDecoder().decode([SidebarFavorite].self, from: data)) ?? defaults
     }
 
+    /// 编码待存盘；失败时返回空数据（下次读取即回落 `defaults`）
     static func encode(_ list: [SidebarFavorite]) -> Data {
         (try? JSONEncoder().encode(list)) ?? Data()
     }

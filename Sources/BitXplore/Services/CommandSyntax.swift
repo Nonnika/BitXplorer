@@ -3,12 +3,15 @@ import Foundation
 /// 命令面板的语法高亮：把输入切成带类别的片段（按字符偏移）。
 /// 规则跟随路径前往（`>> 路径`）、FileSearch（`/名称/范围/类型`）与 TextReplace（`%s/路径/目标/替换`）的解析，只管着色；改语法时两边一起改
 enum CommandSyntax {
+    /// token 的着色类别，由 `HighlightedField` 映射成具体颜色
     enum Kind: Hashable, Sendable { case keyword, separator, variable, escape, wildcard, argument, error }
+    /// 一个 token：`range` 为字符（非字节）偏移，只覆盖输入的原字符
     struct Token: Hashable, Sendable {
         let range: Range<Int>
         let kind: Kind
     }
 
+    /// 把整条面板命令切成 token
     static func tokens(_ text: String) -> [Token] {
         var highlighter = Highlighter(chars: Array(text))
         highlighter.command(0, highlighter.chars.count)
@@ -23,11 +26,14 @@ enum CommandSyntax {
     }
 }
 
+// MARK: - 高亮器（按字符偏移切 token）
+
 private struct Highlighter {
     typealias Kind = CommandSyntax.Kind
     let chars: [Character]
     var tokens: [CommandSyntax.Token] = []
 
+    /// 记一个 token；空区间不记
     mutating func add(_ start: Int, _ end: Int, _ kind: Kind) {
         if start < end { tokens.append(.init(range: start..<end, kind: kind)) }
     }
@@ -50,6 +56,7 @@ private struct Highlighter {
         }
     }
 
+    /// 只有 `\x` 算转义，其余不着色
     private mutating func pathEscapes(_ start: Int, _ end: Int) {
         var i = start
         while i < end {
@@ -90,8 +97,9 @@ private struct Highlighter {
             while i < end, chars[i] != "/" { i += 1 }
             let option = String(chars[s..<i]).trimmingCharacters(in: .whitespaces).lowercased()
             guard !option.isEmpty else { continue }
-            let valid = ["g", "f", "d"].contains(option) || (option.hasPrefix("d:") && (Int(option.dropFirst(2)) ?? 0) >= 1)
-            add(s, i, valid ? .keyword : .error)
+            let isValid = ["g", "f", "d"].contains(option)
+                || (option.hasPrefix("d:") && (Int(option.dropFirst(2)) ?? 0) >= 1)
+            add(s, i, isValid ? .keyword : .error)
         }
     }
 

@@ -1,14 +1,18 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
 /// 底部路径栏（原生 AppKit NSPathControl + 行内路径编辑）
 struct BreadcrumbBar: View {
     @Binding var currentURL: URL
+    /// 是否处于行内路径编辑态（由 ⌘⇧G 或双击面包屑进入）
     @Binding var isEditingPath: Bool
+    /// 解析出目标路径后回调，由上层切换当前目录
     let onNavigate: (URL) -> Void
 
     @State private var editPath = ""
-    @State private var pathNotFound = false
+    /// 输入解析失败时显示「路径不存在」
+    @State private var isPathNotFound = false
+    /// 编辑态下让输入框自动抢到焦点
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -78,20 +82,20 @@ struct BreadcrumbBar: View {
                 .onSubmit { commitEdit() }
                 .onExitCommand { cancelEdit() }
                 .onChange(of: editPath) {
-                    if pathNotFound {
-                        pathNotFound = false
+                    if isPathNotFound {
+                        isPathNotFound = false
                     }
                 }
                 .task {
                     editPath = currentURL.path
-                    pathNotFound = false
+                    isPathNotFound = false
                     isFocused = true
                     try? await Task.sleep(for: .milliseconds(50))
                     guard !Task.isCancelled, isFocused else { return }
                     NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
                 }
 
-            if pathNotFound {
+            if isPathNotFound {
                 Text("路径不存在")
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -110,6 +114,7 @@ struct BreadcrumbBar: View {
         .onExitCommand { cancelEdit() }
     }
 
+    /// 提交输入的路径：为空直接退出编辑，解析失败原地提示并响铃
     private func commitEdit() {
         let raw = editPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else {
@@ -118,7 +123,7 @@ struct BreadcrumbBar: View {
         }
 
         guard let resolvedURL = FileSystemService.resolve(raw, relativeTo: currentURL) else {
-            pathNotFound = true
+            isPathNotFound = true
             NSSound.beep()
             return
         }
@@ -127,16 +132,18 @@ struct BreadcrumbBar: View {
         cancelEdit()
     }
 
+    /// 退出编辑态并清掉输入与错误提示
     private func cancelEdit() {
         isEditingPath = false
         isFocused = false
-        pathNotFound = false
+        isPathNotFound = false
         editPath = ""
     }
 }
 
 // MARK: - 原生 AppKit NSPathControl 封装
 
+/// 包一层 NSPathControl：单击某一节跳转该目录，双击空白或当前目录进入行内编辑
 private struct NativePathControl: NSViewRepresentable {
     let url: URL
     let onNavigate: (URL) -> Void
@@ -184,6 +191,7 @@ private struct NativePathControl: NSViewRepresentable {
         return CGSize(width: max(0, width), height: height)
     }
 
+    /// 承接 NSPathControl 的点击与双击动作
     @MainActor
     final class Coordinator: NSObject {
         var currentURL: URL
@@ -200,6 +208,7 @@ private struct NativePathControl: NSViewRepresentable {
             self.onStartEdit = onStartEdit
         }
 
+        /// 点到别的层级才跳转，点当前目录无动作
         @objc func pathItemClicked(_ sender: NSPathControl) {
             guard let clickedURL = sender.clickedPathItem?.url else { return }
             if clickedURL.standardizedFileURL.path != currentURL.standardizedFileURL.path {
@@ -207,6 +216,7 @@ private struct NativePathControl: NSViewRepresentable {
             }
         }
 
+        /// 双击空白或当前目录进入编辑态（双击其它层级由 `pathItemClicked` 跳转）
         @objc func pathDoubleClicked(_ sender: NSPathControl) {
             guard let clickedURL = sender.clickedPathItem?.url else {
                 onStartEdit()

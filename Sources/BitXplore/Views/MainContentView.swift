@@ -1,5 +1,5 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
 /// 主内容视图 - 整合原生工具栏、搜索，承载单栏/双栏（⌘D）文件面板
 struct MainContentView: View {
@@ -166,7 +166,11 @@ struct MainContentView: View {
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture { showPalette = false }
-                    CommandPalette(isPresented: $showPalette, currentURL: active.currentURL, initialText: paletteSeed) { url in
+                    CommandPalette(
+                        isPresented: $showPalette,
+                        currentURL: active.currentURL,
+                        initialText: paletteSeed
+                    ) { url in
                         active.open(url)
                     }
                     .padding(.top, 48)
@@ -252,10 +256,10 @@ struct PaneView: View {
     @State private var watcherRun = 0
 
     /// 搜索过滤后的文件列表（Pane 内已缓存）
-    var displayedFiles: [FileItem] { pane.displayedFiles }
+    private var displayedFiles: [FileItem] { pane.displayedFiles }
 
     /// 状态栏统计：无选中直接短路；有选中时单循环累加，不分配中间数组
-    var selectedStats: (count: Int, size: Int64) {
+    private var selectedStats: (count: Int, size: Int64) {
         let selected = pane.selectedURLs
         guard !selected.isEmpty else { return (0, 0) }
         var count = 0
@@ -333,8 +337,10 @@ struct PaneView: View {
         }
     }
 
+    // MARK: - 状态栏
+
     private var statusBar: some View {
-        let stats = selectedStats  // 每次 body 只算一次（原来被引用 4 次）
+        let stats = selectedStats  // 每次 body 只算一次，避免重复遍历选区
         return HStack(spacing: 8) {
             if pane.searchText.isEmpty {
                 Text("\(pane.files.count) 个项目")
@@ -361,6 +367,8 @@ struct PaneView: View {
         .padding(.vertical, 4)
     }
 
+    // MARK: - 目录加载与监视
+
     /// 后台线程枚举目录；token 使快速连续导航时旧的慢结果被丢弃，旧任务同时被取消
     private func loadFiles(clearSelection: Bool, select: URL? = nil) {
         loadToken += 1
@@ -381,13 +389,17 @@ struct PaneView: View {
             let worker = Task.detached(priority: .userInitiated) {
                 try service.listDirectory(at: url, showHidden: showHidden)
             }
-            let items = (try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })) ?? []
+            let items = (try? await withTaskCancellationHandler(
+                operation: { try await worker.value },
+                onCancel: { worker.cancel() }
+            )) ?? []
             // 视图已消失 / 已有更新的加载：不再回写，也不再为死视图 startWatcher
             guard !Task.isCancelled, token == loadToken else { return }
             // 诊断：排查 Table 崩溃时，终端里能看到崩溃前最后的列表变化
             print("[BitXplore] load \(url.path): \(pane.files.count) → \(items.count)")
             pane.setFiles(items, for: url)
-            if let select, let match = items.first(where: { $0.url.standardizedFileURL == select.standardizedFileURL }) {
+            if let select,
+               let match = items.first(where: { $0.url.standardizedFileURL == select.standardizedFileURL }) {
                 pane.selectedURLs = [match.url]
             } else if !clearSelection {
                 let existing = Set(items.map(\.url))
@@ -457,7 +469,10 @@ struct PaneView: View {
             let worker = Task.detached(priority: .utility) {
                 try service.listDirectory(at: watchedURL, showHidden: showHidden)
             }
-            let updated = (try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })) ?? []
+            let updated = (try? await withTaskCancellationHandler(
+                operation: { try await worker.value },
+                onCancel: { worker.cancel() }
+            )) ?? []
             // 已被 stopWatcher / 新一轮刷新取代：直接退出，不碰新任务的状态
             guard run == watcherRun, !Task.isCancelled, token == loadToken else { return }
             guard watchedURL == pane.currentURL,
@@ -503,6 +518,8 @@ private struct PaneProbe: NSViewRepresentable {
         private var wantsFocus = false
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        // MARK: - 焦点
 
         func update(focusRequest: Int, wantsFocus: Bool) {
             self.focusRequest = focusRequest
@@ -550,6 +567,8 @@ private struct PaneProbe: NSViewRepresentable {
                 return paneRect.contains(NSPoint(x: frame.midX, y: frame.midY))
             }
         }
+
+        // MARK: - 键盘
 
         /// Vim 键位下在工具栏搜索框按 Esc：保留筛选结果，焦点回到列表（回到 Normal 模式，接着可按 `:` 等）
         private func handleEscapeInSearch(_ event: NSEvent) -> Bool {
@@ -621,7 +640,9 @@ private struct PaneProbe: NSViewRepresentable {
                 }
                 return handled ? nil : event
             }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown]
+            ) { [weak self] event in
                 MainActor.assumeIsolated {
                     if let self, event.window === self.window,
                        self.bounds.contains(self.convert(event.locationInWindow, from: nil)) {

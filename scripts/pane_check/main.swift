@@ -1,10 +1,15 @@
 // Pane tableGeneration / setFiles 自检：见 run.sh
 import Foundation
 
+/// 断言失败时打印原因并以非零码退出
 func check(_ ok: Bool, _ what: String, line: Int = #line) {
-    if !ok { print("FAIL line \(line): \(what)"); exit(1) }
+    if !ok {
+        print("FAIL line \(line): \(what)")
+        exit(1)
+    }
 }
 
+/// 造一个位于 dir 下的普通文件条目，避免测试依赖真实磁盘
 func makeItem(_ dir: URL, _ name: String) -> FileItem {
     FileItem(url: dir.appendingPathComponent(name), isDirectory: false, size: 1, modificationDate: nil)
 }
@@ -89,4 +94,4 @@ sp.searchText = ""
 check(sp.displayedFiles == sp.files, "清空搜索后 displayedFiles 应等于 files")
 check(sp.tableGeneration == sgen1, "清空搜索使可见条目增加时不应重建")
 
-print("pane_check: all checks passed")
+print("pane_check OK")

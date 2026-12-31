@@ -1,6 +1,6 @@
 // swift-tools-version: 6.4
-import PackageDescription
 import Foundation
+import PackageDescription
 
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 

@@ -4,6 +4,11 @@ set -e
 cd "$(dirname "$0")/../.."
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 T=$(mktemp -d)
-swiftc Sources/BitXplore/Views/HighlightedField.swift Sources/BitXplore/Services/CommandSyntax.swift scripts/field_check/main.swift -o "$T/field_check"
+trap 'rm -rf "$T"' EXIT
+
+swiftc \
+    Sources/BitXplore/Views/HighlightedField.swift \
+    Sources/BitXplore/Services/CommandSyntax.swift \
+    scripts/field_check/main.swift \
+    -o "$T/field_check"
 "$T/field_check"
-rm -rf "$T"

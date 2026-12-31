@@ -1,7 +1,7 @@
-import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
 import Quartz
+import SwiftUI
+import UniformTypeIdentifiers
 
 /// 文件列表：纯原生 SwiftUI Table，支持列排序、多选、右键菜单、键盘导航与行内重命名
 struct FileListView: View {
@@ -50,9 +50,21 @@ struct FileListView: View {
     @State private var magicRenameURLs: [URL] = []
 
     @State private var sortCache = FileListSortCache()
-    /// 排序结果缓存：files / sortOrder 未变时直接复用，避免每次 body/选中变化都全量 ICU 排序
+    /// 后台排序结果（含它对应的输入）：只有超过 `syncSortLimit` 的大列表会用到
+    @State private var asyncSort = AsyncSort()
+    /// files 变化后正在等行数据就绪（大列表要等后台结果）：就绪后执行一次依赖行内容的动作
+    @State private var isAwaitingRows = false
+
+    /// 主线程就地排序的条目数上限：不超过它时同步排完（耗时 < 1ms），首帧即有行、不闪空表；
+    /// 超过则交给后台任务，避免 2 万项目录把整段排序压在主线程上
+    private static let syncSortLimit = 200
+
+    /// 表格行数据。小列表就地同步排序，由 `sortCache` 复用（files / sortOrder 未变时不重排）；
+    /// 大列表读后台算好并发布的结果，输入变了而结果还没回来（换目录、改搜索）时先按读到的顺序显示，
+    /// 不闪空表，也避免同一 Table 身份下数据先骤减到 0 再涨回来
     private var sortedFiles: [FileItem] {
-        sortCache.sorted(files, order: sortOrder)
+        if files.count <= Self.syncSortLimit { return sortCache.sorted(files, order: sortOrder) }
+        return asyncSort.files == files ? asyncSort.rows : files
     }
 
     var body: some View {
@@ -145,31 +157,24 @@ struct FileListView: View {
         }
         // ↑↓ 由 Table 原生切换选中；→ 进入选中的文件夹，← 返回上一级；Delete / ⌦ 移到废纸篓
         // 长按的 .repeat 也要走 latest（见其注释），否则 ←→ 拿着旧的 currentURL / 选中项原地不动
-        .onKeyPress(keys: [.return, .delete, .deleteForward, .leftArrow, .rightArrow, .space, .escape, KeyEquivalent("\u{F705}")]) {
+        .onKeyPress(keys: [
+            .return, .delete, .deleteForward, .leftArrow, .rightArrow, .space, .escape, KeyEquivalent("\u{F705}")
+        ]) {
             latest.view?.handleKey($0) ?? .ignored
         }
         .onKeyPress(phases: [.down, .repeat]) { latest.view?.handleVim($0) ?? .ignored }
-        // 始终有光标：进入目录等导致无选中时落在第一项，长按 → / l 才能一路进入下去（方向键与 Vim 一致）
-        .onChange(of: files) {
-            if selectedURLs.isEmpty, pendingRename == nil, let first = sortedFiles.first {
-                selectedURLs = [first.url]
-            }
-        }
+        // 排序数据流：files / sortOrder 变化时重排，大列表在后台算，行数据就绪后再做依赖行内容的动作
+        // （新建文件夹进入重命名、无选中时把光标落到第一行，见 rowsReady）；
+        // 首次出现时 files 可能已经就位（没有变化事件，例如首次加载、新开一栏），所以 onAppear 也排一次
+        .onChange(of: files) { filesDidChange() }
+        .onChange(of: sortOrder) { scheduleSort() }
+        .onAppear { scheduleSort() }
         .renameAction { startRename() }
         // Quick Look 打开时跟随选中项（↑↓ 浏览）；未打开时不算预览、不解压 zip
         .onChange(of: selectedURLs) { refreshQuickLookIfVisible() }
         .onChange(of: newFolderTrigger) { startCreateFolder() }
         .onChange(of: renameTrigger) { startRename() }
         .onChange(of: currentURL) { cancelRename(); pendingRename = nil }
-        // 新建的文件夹出现在列表里后：选中、滚到可见、进入重命名
-        .onChange(of: files) {
-            guard let target = pendingRename,
-                  let item = files.first(where: { $0.url.standardizedFileURL.path == target.standardizedFileURL.path })
-            else { return }
-            pendingRename = nil
-            scrollTarget = item.url
-            startRename(target: item.url)
-        }
         .overlay {
             if files.isEmpty {
                 Group {
@@ -235,6 +240,57 @@ struct FileListView: View {
                 }
                 drop(urls, into: currentURL)
             }
+        }
+    }
+
+    // MARK: - 排序数据流
+
+    /// files 变化：重排行数据，并要求行数据就绪后做一次依赖行内容的动作
+    private func filesDidChange() {
+        isAwaitingRows = true
+        scheduleSort()
+    }
+
+    /// files / sortOrder 变化后重算行数据：小列表就地同步排（见 `sortedFiles`），大列表交给后台任务
+    private func scheduleSort() {
+        // 小列表不走后台；顺手丢掉遗留的大列表结果，别一直攥着几万条不放
+        guard files.count > Self.syncSortLimit else {
+            if !asyncSort.rows.isEmpty { asyncSort = AsyncSort() }
+            rowsReady()
+            return
+        }
+        // 过期结果靠输入比对判定（与 sortCache 同一套语义）：`sorted(using:)` 中途无法取消，
+        // 所以不持有 Task 去 cancel，只保证最后一次请求的结果一定会发布
+        let snapshot = files
+        let order = sortOrder
+        Task { @MainActor in
+            let rows = await Task.detached(priority: .userInitiated) {
+                FileSortComparator.fastSorted(snapshot, order: order) ?? snapshot.sorted(using: order)
+            }.value
+            // 期间又换了目录 / 排序列：这次结果已过期，丢弃（最新一次请求的结果随后会到达）
+            guard snapshot == files, order == sortOrder else { return }
+            // 存当前的 files 而不是请求时的快照：两者内容相同，但共享 buffer 能让后续的 == 走指针快路径
+            asyncSort = AsyncSort(files: files, rows: rows)
+            rowsReady()
+        }
+    }
+
+    /// 行数据已对应当前 files / sortOrder：执行一次依赖行内容的动作。
+    /// 只有 files 变化会置位（点列头、改选中不触发），置位后只消费一次，所以既不会丢也不会重复
+    private func rowsReady() {
+        guard isAwaitingRows else { return }
+        isAwaitingRows = false
+        // 新建的文件夹出现在列表里后：选中、滚到可见、进入重命名
+        if let target = pendingRename,
+           let item = files.first(where: { $0.url.standardizedFileURL.path == target.standardizedFileURL.path }) {
+            pendingRename = nil
+            scrollTarget = item.url
+            startRename(target: item.url)
+            return
+        }
+        // 始终有光标：进入目录等导致无选中时落在第一项，长按 → / l 才能一路进入下去（方向键与 Vim 一致）
+        if selectedURLs.isEmpty, pendingRename == nil, let first = sortedFiles.first {
+            selectedURLs = [first.url]
         }
     }
 
@@ -828,7 +884,8 @@ final class QuickLook: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegat
     }
 
     /// 当前预览项图标在屏幕上的位置；行不可见时返回 .zero，面板退化为淡入淡出
-    nonisolated func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!,
+                                  sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
         let url = (item as? NSURL) as URL?
         return MainActor.assumeIsolated {
             guard let table = tableView, let window = table.window,
@@ -850,9 +907,17 @@ final class QuickLook: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegat
     }
 }
 
+// MARK: - 表格身份与排序缓存
+
 /// Table 的身份：仅由列表代次决定（换目录或可见条目减少时 Pane 会换新代次，规避 SwiftUI Table 骤减崩溃）
 private struct TableIdentity: Hashable {
     let generation: UUID
+}
+
+/// 后台排序结果：`files` 记录这份行数据是由哪批输入算出来的，输入一变（换目录、改搜索）即视为未就绪
+private struct AsyncSort {
+    var files: [FileItem] = []
+    var rows: [FileItem] = []
 }
 
 /// 排序结果缓存：files / sortOrder 相同则复用上次的排序数组
@@ -863,7 +928,7 @@ private final class FileListSortCache {
 
     func sorted(_ files: [FileItem], order: [FileSortComparator]) -> [FileItem] {
         if files == self.files, order == self.order { return result }
-        let sorted = files.sorted(using: order)
+        let sorted = FileSortComparator.fastSorted(files, order: order) ?? files.sorted(using: order)
         self.files = files
         self.order = order
         self.result = sorted
