@@ -73,6 +73,8 @@ struct BitXploreApp: App {
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
     /// 是否启用 Vim 键位（已安装版本沿用同名键，勿改键名）
     @AppStorage("vimMode") private var isVimModeEnabled = true
+    /// 是否显示右侧 Git 提交树面板（⌘⌥G / 工具栏按钮切换，跨启动保留）
+    @AppStorage("showGitTree") private var isShowingGitTree = false
 
     /// 文件操作服务：无状态，可直接在后台任务中复用
     private let fsService = FileSystemService()
@@ -165,6 +167,7 @@ struct BitXploreApp: App {
                     clipboardURLs: $clipboardURLs,
                     clipboardIsCut: $clipboardIsCut,
                     showHiddenFiles: $isShowingHiddenFiles,
+                    showGitTree: $isShowingGitTree,
                     fsService: fsService,
                     refreshTick: refreshTick,
                     onNewFolder: { active.newFolderTrigger += 1 }
@@ -220,6 +223,11 @@ struct BitXploreApp: App {
                     isShowingHiddenFiles.toggle()
                 }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
+
+                Button(isShowingGitTree ? "隐藏 Git 提交树" : "显示 Git 提交树") {
+                    isShowingGitTree.toggle()
+                }
+                .keyboardShortcut("g", modifiers: [.command, .option])
 
                 Toggle("Vim 键位", isOn: $isVimModeEnabled)
 

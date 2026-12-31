@@ -15,6 +15,8 @@ struct MainContentView: View {
     @Binding var clipboardURLs: [URL]
     @Binding var clipboardIsCut: Bool
     @Binding var showHiddenFiles: Bool
+    /// 右侧 Git 提交树面板开关（⌘⌥G / 工具栏按钮）
+    @Binding var showGitTree: Bool
     let fsService: FileSystemService
     /// App 级操作（粘贴/废纸篓）完成后递增，触发重新加载
     let refreshTick: Int
@@ -25,6 +27,8 @@ struct MainContentView: View {
     @State private var focusRequest = 1
     @FocusState private var searchFocused: Bool
     @State private var showPalette = false
+    /// 右侧 Git 提交树面板宽度（拖拽左边缘调整）
+    @State private var gitTreeWidth: CGFloat = 320
     /// 打开命令面板时预填的内容（`/` 进入文件搜索）
     @State private var paletteSeed = ""
     /// 搜索框草稿与防抖：停止输入 ~120ms 后才写入 pane.searchText，避免逐键重建 Table
@@ -70,9 +74,11 @@ struct MainContentView: View {
 
     var body: some View {
         GeometryReader { geo in
+            // 右侧面板吃掉一部分宽度，双栏/分隔条按剩余宽度算，不与 git 面板抢位置
+            let contentWidth = max(geo.size.width - (showGitTree ? gitTreeWidth : 0), 200)
             HStack(spacing: 0) {
                 paneView(0)
-                    .frame(width: isDualPane ? geo.size.width * splitFraction : nil)
+                    .frame(width: isDualPane ? contentWidth * splitFraction : nil)
                 if isDualPane {
                     Divider()
                         .overlay {
@@ -82,16 +88,34 @@ struct MainContentView: View {
                                 .contentShape(Rectangle())
                                 .pointerStyle(.columnResize)
                                 .gesture(DragGesture(coordinateSpace: .named("split")).onChanged { value in
-                                    splitFraction = Self.clampSplit(value.location.x / geo.size.width)
+                                    splitFraction = Self.clampSplit(value.location.x / contentWidth)
                                 })
                                 .onTapGesture(count: 2) { withAnimation(.snappy) { splitFraction = 0.5 } }
                         }
                         .zIndex(1)  // 拖拽区盖在右栏之上，两侧各 4pt 都可抓
                     paneView(1)
                 }
+                if showGitTree {
+                    Divider()
+                        .overlay {
+                            // 挂在主 HStack 最右侧：拖拽区独立，用 root 坐标换算宽度，与左栏 split 手势互不干扰
+                            Color.clear
+                                .frame(width: 8)
+                                .contentShape(Rectangle())
+                                .pointerStyle(.columnResize)
+                                .gesture(DragGesture(coordinateSpace: .named("root")).onChanged { value in
+                                    gitTreeWidth = Self.clampGitTreeWidth(geo.size.width - value.location.x,
+                                                                         available: geo.size.width)
+                                })
+                        }
+                        .zIndex(1)
+                    GitTreePanel(directory: active.currentURL)
+                        .frame(width: gitTreeWidth)
+                }
             }
             .coordinateSpace(name: "split")
         }
+        .coordinateSpace(name: "root")
         .navigationTitle(currentFolderName)
         .navigationDocument(active.currentURL)
         .toolbarTitleMenu {
@@ -131,6 +155,14 @@ struct MainContentView: View {
                 }
                 .disabled(!active.canGoDown)
                 .help("下一级目录 (⌘↓)")
+            }
+
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: $showGitTree) {
+                    Label("Git 提交树", systemImage: "arrow.triangle.branch")
+                }
+                .toggleStyle(.button)
+                .help("Git 提交树 (⌘⌥G)")
             }
 
             ToolbarItem(placement: .primaryAction) {
@@ -189,6 +221,11 @@ struct MainContentView: View {
 
     /// 分栏占比范围，保证两栏都留有可用宽度
     static func clampSplit(_ fraction: CGFloat) -> CGFloat { min(max(fraction, 0.2), 0.8) }
+
+    /// 右侧 Git 面板宽度范围：至少 200pt，且给左边的文件栏留下 320pt
+    static func clampGitTreeWidth(_ width: CGFloat, available: CGFloat) -> CGFloat {
+        min(max(width, 200), max(200, available - 320))
+    }
 
     private func paneView(_ index: Int) -> some View {
         PaneView(
