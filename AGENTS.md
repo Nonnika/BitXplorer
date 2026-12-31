@@ -41,7 +41,7 @@ Not lazy about: understanding the problem (read it fully and trace the real flow
 - **Release packaging**: `./package_app.sh` builds x86_64, arm64 and Universal, and puts **every artifact in `build/`** (gitignored): `build/BitXplore_<ver>-amd64.dmg`, `-arm64.dmg`, `-universal.dmg`, plus a runnable `build/BitXplore.app`. Intermediates stay in `.build/`: Universal at `.build/apple/Products/Release/`, single-arch at `.build/<arch>-apple-macosx/release/`. Nothing is written to the repo root.
 - **Versioning**: `Sources/BitXplore/AppVersion.swift` is the single source of truth (`marketing` + `build`). Bump it there only — window title and `Info.plist` (via `package_app.sh` grep) sync automatically. Never hardcode a version elsewhere. The bump is **manual**: no CI, no auto-increment, no `git describe` fallback, so the file and the release tag are updated by hand together.
 - **Multi-arch builds need full Xcode**: `--arch arm64 --arch x86_64` (hence `package_app.sh`) fails with `xcbuild executable ... does not exist` when `xcode-select -p` points at Command Line Tools. Fix: `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`. Single-arch `swift build` works with CLT alone.
-- **Upgrading an installed app**: fixed bundle id `top.struct.bitxplore`, no auto-updater, and almost no user state (only `@AppStorage` keys `hasSeenOnboarding`, `customTerminalPath`, `sidebarFavorites` and `vimMode`; no Application Support) — update by dragging the new app over `/Applications/BitXplore.app` and choosing 替换.
+- **Upgrading an installed app**: fixed bundle id `top.struct.bitxplore`, no auto-updater, and almost no user state (only `@AppStorage` keys `hasSeenOnboarding`, `customTerminalPath`, `sidebarFavorites`, `vimMode` and `showGitTree`; no Application Support) — update by dragging the new app over `/Applications/BitXplore.app` and choosing 替换.
 - `@MainActor` on UI-sharing observable types; models use `@Observable` (`TreeNode`, `Pane`) or value-type `struct` (`FileItem`). No ObservableObject/ViewModel layer.
 - Reusable file operations live in `FileSystemService` — reuse it for CRUD/trash/reveal/copy-path instead of duplicating logic. One-off filesystem probes (`fileExists`, `open` with `O_EVTONLY` for watching) may use Foundation directly.
 - Icons: SF Symbols for generic UI, `NSWorkspace.icon(forFile:)` for real file icons.
@@ -86,6 +86,9 @@ Not lazy about: understanding the problem (read it fully and trace the real flow
 | `Services/FileSearch.swift` | 命令面板 `/` 文件搜索：语法解析（名称/通配/`$REGX`/范围 `g`/`d:N`/类型 `f`/`d`）、遍历与匹配 |
 | `Services/TextReplace.swift` | 命令面板 `%s` 批量改名：语法解析、变量（`$FILENAME`/`$SUFFIX`/`$DATETIME`）、通配/正则替换、冲突检查 |
 | `Services/CommandSyntax.swift` | 命令面板与重命名输入框的实时语法高亮 token 划分 |
+| `Services/GitTreeService.swift` | Git 提交树服务：`git log --graph` 图形输出与 `git show --name-status` 改动文件的解析（纯函数）+ 带超时的 git 子进程执行 |
+| `Views/MainContentView.swift` | 主内容：工具栏、单/双栏布局、右侧 Git 面板挂载与宽度拖拽、面板加载与 `DispatchSource` 目录监视（`startWatcher()`）、焦点协调 `PaneProbe` |
+| `Views/GitTreePanel.swift` | 右侧 Git 提交树面板：提交图（图形前缀 + 短 hash/装饰/作者/相对时间/标题）与点击展开的改动文件清单，非仓库时显示空状态 |
 | `Views/MainContentView.swift` | 主内容：工具栏、单/双栏布局、面板加载与 `DispatchSource` 目录监视（`startWatcher()`）、焦点协调 `PaneProbe` |
 | `Views/FileListView.swift` | 文件列表（AppKit `NSTableView` 封装）：右键菜单、拖放、Quick Look、键盘导航 |
 | `Views/SidebarTreeView.swift` | 侧边栏：快速访问（可拖入排序）+ 目录树 |
@@ -131,7 +134,7 @@ swift build --disable-sandbox
 # 发布打包（三架构 .app + 三个 dmg，全部产出在 build/）
 ./package_app.sh
 
-# 全部自检（目前 5 个：field / pane / replace / search / zip）
+# 全部自检（目前 7 个：field / gittree / pane / perf / replace / search / zip）
 for f in scripts/*/run.sh; do bash "$f"; done
 
 # 单个自检示例
