@@ -27,12 +27,6 @@ struct OnboardingView: View {
     @State private var isFullDiskAccessGranted: Bool
     /// 待授权的受保护位置列表
     @State private var targets: [FolderTarget]
-    /// 是否正在逐个申请授权，申请期间暂停后台复查
-    @State private var isRequesting = false
-    /// 是否点过「一键申请权限」：点过之后才复查被拒绝项，避免初始化时触发 TCC 弹窗
-    @State private var hasAttemptedRequest = false
-    /// 申请任务句柄，视图消失或重新申请时取消上一轮
-    @State private var requestTask: Task<Void, Never>?
 
     // MARK: - 生命周期
 
@@ -52,7 +46,7 @@ struct OnboardingView: View {
 
     /// 是否已覆盖全部位置，用于把界面切到「已获得权限」的收尾状态
     private var isAllGranted: Bool {
-        isFullDiskAccessGranted || (!targets.isEmpty && targets.allSatisfy { $0.status == .granted })
+        isFullDiskAccessGranted || targets.allSatisfy { $0.status == .granted }
     }
 
     /// 是否有位置被明确拒绝，据此给出「打开系统设置」入口
@@ -71,9 +65,11 @@ struct OnboardingView: View {
         return true
     }
 
-    /// 实际列出目录内容以触发（或验证）macOS TCC 文件夹授权弹窗，仅在用户主动触发后调用
-    private nonisolated static func probeAccess(at url: URL) -> Bool {
-        (try? FileManager.default.contentsOfDirectory(atPath: url.path)) != nil
+    /// 实际列出目录内容以触发（或验证）macOS TCC 文件夹授权弹窗；放后台执行，避免弹窗等待阻塞主线程
+    private nonisolated static func probeAccess(at url: URL) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            (try? FileManager.default.contentsOfDirectory(atPath: url.path)) != nil
+        }.value
     }
 
     /// 只用 fileExists / mountedVolumeURLs 发现存在的受保护目录与挂载卷，绝不在初始化时触发 TCC 弹窗
@@ -135,7 +131,7 @@ struct OnboardingView: View {
                     .font(.title2.bold())
                 Text(isAllGranted
                      ? "BitXplore 现在可以直接浏览和管理这些位置的文件。"
-                     : "点击下方按钮，系统将依次弹出「桌面」「文稿」「下载」等位置的访问确认，一次性完成授权。")
+                     : "系统将依次弹出「桌面」「文稿」「下载」等位置的访问确认，请逐项点击允许。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -172,47 +168,17 @@ struct OnboardingView: View {
                     Button("开始使用") { dismiss() }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
-                } else if hasDenied && !isRequesting {
+                } else if hasDenied {
                     Button("打开系统设置", action: openFilesAndFoldersSettings)
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
-                } else {
-                    Button(isRequesting ? "正在申请…" : "一键申请权限", action: startRequestAll)
-                        .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isRequesting)
                 }
             }
         }
         .padding(24)
         .frame(width: 460)
-        .onDisappear { requestTask?.cancel() }
-        // 轮询仅在用户开启了「完全磁盘访问」或此前已被拒绝且当前在系统设置里重新勾选时自动变绿
-        .task {
-            while !isAllGranted, !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, !isRequesting else { continue }
-                if Self.hasFullDiskAccess() {
-                    withAnimation(.snappy) {
-                        isFullDiskAccessGranted = true
-                        for i in targets.indices { targets[i].status = .granted }
-                    }
-                    continue
-                }
-                if hasAttemptedRequest {
-                    for i in targets.indices where targets[i].status == .denied {
-                        guard !Task.isCancelled, !isRequesting else { break }
-                        let url = targets[i].url
-                        let isGranted = await Task.detached(priority: .userInitiated) {
-                            Self.probeAccess(at: url)
-                        }.value
-                        if isGranted, !Task.isCancelled {
-                            withAnimation(.snappy) { targets[i].status = .granted }
-                        }
-                    }
-                }
-            }
-        }
+        // 进页面即自动逐个申请；视图消失时 SwiftUI 自动取消该任务
+        .task { await requestAll() }
     }
 
     // MARK: - 视图构建
@@ -242,30 +208,38 @@ struct OnboardingView: View {
 
     // MARK: - 操作
 
-    /// 顺序弹出各位置的授权确认：逐个用真实列目录触发 TCC 弹窗，结果写回对应状态
-    private func startRequestAll() {
-        requestTask?.cancel()
-        isRequesting = true
-        hasAttemptedRequest = true
-        requestTask = Task {
-            defer { isRequesting = false }
-            for i in targets.indices {
-                guard !Task.isCancelled else { return }
-                if targets[i].status == .granted { continue }
-                let url = targets[i].url
-                withAnimation(.snappy) { targets[i].status = .requesting }
-                let isGranted = await Task.detached(priority: .userInitiated) {
-                    Self.probeAccess(at: url)
-                }.value
-                guard !Task.isCancelled else { return }
-                withAnimation(.snappy) { targets[i].status = isGranted ? .granted : .denied }
-            }
+    /// 顺序弹出各位置的授权确认：逐个用真实列目录触发 TCC 弹窗，结果写回对应状态；
+    /// 之后每秒复查，直到全部允许（开启完全磁盘访问、或在系统设置里重新勾选后自动转绿）
+    private func requestAll() async {
+        for i in targets.indices where targets[i].status != .granted {
+            guard !Task.isCancelled else { return }
+            withAnimation(.snappy) { targets[i].status = .requesting }
+            let isGranted = await Self.probeAccess(at: targets[i].url)
+            guard !Task.isCancelled else { return }
+            withAnimation(.snappy) { targets[i].status = isGranted ? .granted : .denied }
+        }
+
+        while !isAllGranted, !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
             if Self.hasFullDiskAccess() {
-                withAnimation(.snappy) {
-                    isFullDiskAccessGranted = true
-                    for i in targets.indices { targets[i].status = .granted }
+                grantAll()
+                return
+            }
+            for i in targets.indices where targets[i].status == .denied {
+                guard !Task.isCancelled else { return }
+                if await Self.probeAccess(at: targets[i].url) {
+                    withAnimation(.snappy) { targets[i].status = .granted }
                 }
             }
+        }
+    }
+
+    /// 完全磁盘访问已开启：所有位置直接视为已允许
+    private func grantAll() {
+        withAnimation(.snappy) {
+            isFullDiskAccessGranted = true
+            for i in targets.indices { targets[i].status = .granted }
         }
     }
 
