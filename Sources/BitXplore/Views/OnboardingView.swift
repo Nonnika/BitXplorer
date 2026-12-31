@@ -24,18 +24,11 @@ struct OnboardingView: View {
 
     @Environment(\.dismiss) private var dismiss
     /// 是否已获「完全磁盘访问权限」：为真时所有位置直接视为已允许
-    @State private var isFullDiskAccessGranted: Bool
+    @State private var isFullDiskAccessGranted = false
     /// 待授权的受保护位置列表
-    @State private var targets: [FolderTarget]
-
-    // MARK: - 生命周期
-
-    /// 初始化只做无弹窗探测：已获完全磁盘访问时全部位置直接置为已允许
-    init() {
-        let hasFullDisk = Self.hasFullDiskAccess()
-        _isFullDiskAccessGranted = State(initialValue: hasFullDisk)
-        _targets = State(initialValue: Self.discoverTargets(initialStatus: hasFullDisk ? .granted : .pending))
-    }
+    @State private var targets: [FolderTarget] = []
+    /// 尚在后台探测受保护位置与挂载卷（避免僵死网络卷卡住建窗）
+    @State private var isDiscovering = true
 
     // MARK: - 派生状态
 
@@ -46,7 +39,7 @@ struct OnboardingView: View {
 
     /// 是否已覆盖全部位置，用于把界面切到「已获得权限」的收尾状态
     private var isAllGranted: Bool {
-        isFullDiskAccessGranted || targets.allSatisfy { $0.status == .granted }
+        !isDiscovering && (isFullDiskAccessGranted || targets.allSatisfy { $0.status == .granted })
     }
 
     /// 是否有位置被明确拒绝，据此给出「打开系统设置」入口
@@ -72,8 +65,8 @@ struct OnboardingView: View {
         }.value
     }
 
-    /// 只用 fileExists / mountedVolumeURLs 发现存在的受保护目录与挂载卷，绝不在初始化时触发 TCC 弹窗
-    private static func discoverTargets(initialStatus: FolderTarget.Status) -> [FolderTarget] {
+    /// 只用 fileExists / mountedVolumeURLs 发现存在的受保护目录与挂载卷，绝不在主线程或初始化时访问卷
+    private nonisolated static func discoverTargets(initialStatus: FolderTarget.Status) -> [FolderTarget] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         var list: [FolderTarget] = []
@@ -139,15 +132,27 @@ struct OnboardingView: View {
             }
 
             VStack(spacing: 0) {
-                ForEach(Array(targets.enumerated()), id: \.element.id) { index, target in
-                    if index > 0 { Divider().padding(.horizontal, 12) }
-                    HStack {
-                        Label(target.name, systemImage: target.symbol)
+                if isDiscovering {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在检查可访问位置…")
+                            .foregroundStyle(.secondary)
                         Spacer()
-                        statusBadge(for: target.status)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
+                } else {
+                    ForEach(Array(targets.enumerated()), id: \.element.id) { index, target in
+                        if index > 0 { Divider().padding(.horizontal, 12) }
+                        HStack {
+                            Label(target.name, systemImage: target.symbol)
+                            Spacer()
+                            statusBadge(for: target.status)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                    }
                 }
             }
             .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 10))
@@ -177,8 +182,8 @@ struct OnboardingView: View {
         }
         .padding(24)
         .frame(width: 460)
-        // 进页面即自动逐个申请；视图消失时 SwiftUI 自动取消该任务
-        .task { await requestAll() }
+        // 进页面即后台探测卷与授权状态，再逐个申请；视图消失时 SwiftUI 自动取消该任务
+        .task { await prepare() }
     }
 
     // MARK: - 视图构建
@@ -207,6 +212,20 @@ struct OnboardingView: View {
     }
 
     // MARK: - 操作
+
+    /// 后台探测完全磁盘访问与受保护位置（含挂载卷枚举），避免僵死的网络卷阻塞建窗主线程
+    private func prepare() async {
+        let hasFullDisk = await Task.detached(priority: .userInitiated) { Self.hasFullDiskAccess() }.value
+        guard !Task.isCancelled else { return }
+        let discovered = await Task.detached(priority: .userInitiated) {
+            Self.discoverTargets(initialStatus: hasFullDisk ? .granted : .pending)
+        }.value
+        guard !Task.isCancelled else { return }
+        isFullDiskAccessGranted = hasFullDisk
+        targets = discovered
+        isDiscovering = false
+        await requestAll()
+    }
 
     /// 顺序弹出各位置的授权确认：逐个用真实列目录触发 TCC 弹窗，结果写回对应状态；
     /// 之后每秒复查，直到全部允许（开启完全磁盘访问、或在系统设置里重新勾选后自动转绿）
@@ -272,8 +291,9 @@ private struct AccessAnimation: View {
     private var isAllGranted: Bool { totalCount > 0 && grantedCount >= totalCount }
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
-            let t = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
+        // 全部授权后画面已闭合，暂停时间线避免窗口停留时空转重绘
+        TimelineView(.animation(paused: reduceMotion || isAllGranted)) { timeline in
+            let t = reduceMotion || isAllGranted ? 0 : timeline.date.timeIntervalSinceReferenceDate
             Canvas { g, size in
                 let c = CGPoint(x: size.width / 2, y: size.height / 2)
                 let tint: Color = isAllGranted ? .green : .accentColor

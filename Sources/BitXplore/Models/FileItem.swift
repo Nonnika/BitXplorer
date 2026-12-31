@@ -70,26 +70,7 @@ struct FileItem: Identifiable, Hashable, Sendable {
     /// 权重表没校准通过（异常语言环境）时同样不建键，直接走 ICU
     private static func sortKey(forName name: String) -> SortKey? {
         guard ASCIIFastSort.weights != nil else { return nil }
-        let utf8 = name.utf8
-        guard utf8.count <= SortKey.capacity else { return nil }
-        var key = SortKey()
-        var digitRun = 0
-        var index = 0
-        for byte in utf8 {
-            guard byte >= 0x20, byte <= 0x7E else { return nil }
-            if byte >= 0x30, byte <= 0x39 {
-                digitRun += 1
-                // ICU 只在数字能装进它自己的整数范围时按数值比，
-                // 更长的数字段行为不可复现 —— 交给 ICU
-                guard digitRun <= 18 else { return nil }
-            } else {
-                digitRun = 0
-            }
-            key.bytes[index] = byte
-            index += 1
-        }
-        key.count = UInt8(index)
-        return key
+        return ASCIIFastSort.makeKey(forName: name)
     }
 
     /// 类型列的展示文案（「文件夹」/「文件」/「XXX 文件」），排序与显示共用
@@ -168,6 +149,37 @@ private enum ASCIIFastSort {
     /// 校准后的权重表；nil 表示当前语言环境的字符次序不符合该模型
     static let weights: Weights? = Weights.calibrated()
 
+    /// 给纯可打印 ASCII、长度与数字段都在上限内的名字建排序键；
+    /// 不检查权重表是否可用（校准复验自己也要用）
+    static func makeKey(forName name: String) -> SortKey? {
+        let utf8 = name.utf8
+        guard utf8.count <= SortKey.capacity else { return nil }
+        var key = SortKey()
+        var digitRun = 0
+        var index = 0
+        for byte in utf8 {
+            guard byte >= 0x20, byte <= 0x7E else { return nil }
+            if byte >= 0x30, byte <= 0x39 {
+                digitRun += 1
+                // ICU 只在数字能装进它自己的整数范围时按数值比，
+                // 更长的数字段行为不可复现 —— 交给 ICU
+                guard digitRun <= 18 else { return nil }
+            } else {
+                digitRun = 0
+            }
+            key.bytes[index] = byte
+            index += 1
+        }
+        key.count = UInt8(index)
+        return key
+    }
+
+    /// 多字符复验用的样例名字：覆盖大小写、前导零、数字段、标点与长度差异
+    private static let sampleNames = [
+        "a", "A", "ab", "aB", "Ab", "a1", "a01", "a001", "a2", "a10", "a2b", "a10b",
+        "a1 b", "a 1", "a-b", "a.b", "a b", "a_1", "a-1", "z", "Z", "~", "!1", "1", "01", "10"
+    ]
+
     /// 主级（大小写折叠）与三级（同一主级内的大小写次序）权重，下标为 ASCII 字节
     struct Weights {
         let primary: InlineArray<128, UInt8>
@@ -210,7 +222,18 @@ private enum ASCIIFastSort {
                 }
                 primary[Int(byte)] = group
             }
-            return Weights(primary: primary, caseRank: caseRank)
+            let weights = Weights(primary: primary, caseRank: caseRank)
+            // 模型是用单字符校准的，却要拿去比多字符名字；而「有键 vs 无键」的回退是逐对发生的，
+            // 模型与 ICU 在任一多字符对上分歧都会让比较器不再是严格弱序。
+            // 拿样例名逐对复验，有分歧就整个放弃快速路径（全部回落 ICU）
+            let samples = sampleNames.map { ($0, ASCIIFastSort.makeKey(forName: $0)) }
+            for (lName, lKey) in samples {
+                for (rName, rKey) in samples {
+                    guard let lKey, let rKey else { continue }
+                    guard weights.compare(lKey, rKey) == lName.localizedStandardCompare(rName) else { return nil }
+                }
+            }
+            return weights
         }
 
         /// 比较两个排序键：一级（大小写折叠的主级权重 + 数字段按数值）→ 三级（大小写次序、数字段前导零个数）
@@ -334,7 +357,8 @@ struct FileSortComparator: SortComparator, Hashable, Sendable {
         self.order = order
     }
 
-    /// 按名称列时目录始终排在文件前；其余列比较相同则回落到名称，`order == .reverse` 时整体反转
+    /// 按名称列时目录始终排在文件前（`order == .reverse` 也不翻转，与 `fastSortedName` 的提前返回一致）；
+    /// 其余列比较相同则回落到名称，`order == .reverse` 时把结果整体反转
     func compare(_ lhs: FileItem, _ rhs: FileItem) -> ComparisonResult {
         if key == .name && lhs.isDirectory != rhs.isDirectory {
             return lhs.isDirectory ? .orderedAscending : .orderedDescending

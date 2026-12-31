@@ -45,6 +45,11 @@ check(error("a/x/y/z") != nil && error("/x/y") != nil && error("a//y") != nil, "
 check(parse("a/.$SUFFIX/_$SUFFIX.$SUFFIX")?.replacement == [.text("_"), .suffix, .text("."), .suffix], "$SUFFIX")
 check(error("$SUFFIX/x/y") != nil && error("a/x/$SUFF") == .incomplete,
       "$SUFFIX 不能用于路径，打一半不报错")
+check(parse("a/x/$FILENAME_v2")?.replacement == [.fileName, .text("_v2")],
+      "变量名不吞下划线：$FILENAME_v2")
+check(parse("a/x/$FILENAME_$SUFFIX")?.replacement == [.fileName, .text("_"), .suffix],
+      "变量名不吞下划线：$FILENAME_$SUFFIX")
+check(parse("a/x/$FILENAME2")?.replacement == [.fileName, .text("2")], "变量名后数字按字面")
 check((try? TextReplace.parse(target: "a/b", replacement: "$FILENAME/$SUFFIX").get())
       == TextReplace(paths: [], target: [.text("a/b")], replacement: [.fileName, .text("/"), .suffix]),
       "右键版：/ 为普通字符")
@@ -109,6 +114,38 @@ check(ui.rename([file("photo.jpeg")], write: true).map(\.newName) == ["photo-jpe
       "右键版改名、$SUFFIX 展开")
 check(ui.rename([file("1.png.d")], write: false).isEmpty, "右键版也跳过文件夹")
 
+// 批量改名：先按固定顺序规划，冲突基于批次起始快照，预览与执行、不同输入顺序结果一致
+let orderDir = dir.appendingPathComponent("order", isDirectory: true)
+try! fm.createDirectory(at: orderDir, withIntermediateDirectories: true)
+func orderFile(_ name: String) -> URL { orderDir.appendingPathComponent(name) }
+func resetOrderFiles() {
+    for name in ["a", "aa", "aaaa"] { try? fm.removeItem(at: orderFile(name)) }
+    for name in ["a", "aa"] { fm.createFile(atPath: orderFile(name).path, contents: nil) }
+}
+func summarize(_ changes: [TextReplace.Change]) -> [String] {
+    changes.map { "\($0.url.lastPathComponent)->\($0.newName):\($0.problem ?? "ok")" }.sorted()
+}
+let orderOp = try! TextReplace.parse(target: "a", replacement: "aa").get()
+resetOrderFiles()
+let previewForward = orderOp.rename([orderFile("a"), orderFile("aa")], write: false)
+let previewBackward = orderOp.rename([orderFile("aa"), orderFile("a")], write: false)
+check(summarize(previewForward) == summarize(previewBackward)
+      && previewForward.count == 2 && previewBackward.count == 2,
+      "改名规划与输入顺序无关，预览结果确定")
+check(previewBackward.first { $0.url.lastPathComponent == "a" }?.problem == "已存在同名文件"
+      && previewBackward.first { $0.url.lastPathComponent == "aa" }?.problem == nil,
+      "改名冲突按批次起始磁盘状态判定")
+let writeForward = orderOp.rename([orderFile("a"), orderFile("aa")], write: true)
+let diskForward = (try! fm.contentsOfDirectory(atPath: orderDir.path)).sorted()
+resetOrderFiles()
+let writeBackward = orderOp.rename([orderFile("aa"), orderFile("a")], write: true)
+let diskBackward = (try! fm.contentsOfDirectory(atPath: orderDir.path)).sorted()
+check(summarize(writeForward) == summarize(previewForward)
+      && summarize(writeForward) == summarize(writeBackward)
+      && diskForward == diskBackward && diskForward == ["a", "aaaa"],
+      "预览与执行一致，且与输入顺序无关")
+try? fm.removeItem(at: orderDir)
+
 // 语法高亮
 /// 把搜索框的每个 token 记成「文字:类别前 3 字母」，便于与期望结果比对
 func hl(_ s: String) -> [String] {
@@ -148,5 +185,25 @@ check(hl("%s/$(/a") == ["%s:key", "/:sep", "$(:var", "/:sep"], "括号未闭合"
 check(hl("%s/$(/a\\)b/f)/x/y")[4] == "\\):esc", "内嵌搜索的转义")
 check(hl("%s/$(~/My\\ File)/x/y") == ["%s:key", "/:sep", "$(:var", "\\ :esc", "):var", "/:sep", "/:sep"], "内嵌路径的转义")
 check(hl("%s/a/x/$DATETIME(y\\)m)").suffix(5) == ["(:var", "y:key", "\\):esc", "m:key", "):var"], "日期格式的转义")
+
+// 高亮与解析错误对齐
+check(hl("/a/f/f") == ["/:sep", "/:sep", "f:key", "/:sep", "f:err"], "搜索：重复类型选项标红")
+check(hl("/a/g/d:2") == ["/:sep", "/:sep", "g:key", "/:sep", "d:2:err"], "搜索：重复范围选项标红")
+check(hl("/a/d:2/g") == ["/:sep", "/:sep", "d:2:key", "/:sep", "g:err"], "搜索：范围后重复 g 标红")
+check(hl("/$REGX([)/f") == ["/:sep", "$REGX([):err", "/:sep", "f:key"], "搜索：非法正则标红")
+check(hl("/$REGX(^a") == ["/:sep", "$REGX(^a:err"], "搜索：未闭合正则标红")
+check(hl("%s/$FILENAME/b/c").contains("$FILENAME:err"), "替换：路径中的 $FILENAME 标红")
+check(hl("%s/$REGX(x)/b/c").contains("$REGX(x):err"), "替换：路径中的 $REGX 标红")
+check(hl("%s/a/b/$REGX(x)").last == "$REGX(x):err", "替换：替换文本中的 $REGX 标红")
+check(hl("%s/a/$(/b)").last == "$(/b):err", "替换：目标中的 $(命令) 标红")
+check(hl("%s/a/$REGX/b").contains("$REGX:err"), "替换：$REGX 缺少括号标红")
+let underscoreTokens = hl("%s/a/x/$FILENAME_v2")
+check(underscoreTokens.contains("$FILENAME:var") && !underscoreTokens.contains { $0.hasSuffix(":err") },
+      "高亮：$FILENAME_v2 不吞下划线且不标红")
+check(fhl("$FILENAME", target: true).last == "$FILENAME:var"
+      && fhl("$FILENAME", target: false).last == "$FILENAME:var",
+      "神奇重命名：两栏都允许 $FILENAME")
+check(fhl("$REGX(x)", target: false).last == "$REGX(x):err", "神奇重命名：替换栏的 $REGX 标红")
+check(fhl("$REGX(x)", target: true) == ["$REGX:var", "(:var", "x:arg", "):var"], "神奇重命名：查找栏 $REGX 合法")
 
 print("replace_check OK")

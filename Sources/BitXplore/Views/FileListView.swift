@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 /// 文件列表：纯原生 SwiftUI Table，支持列排序、多选、右键菜单、键盘导航与行内重命名
 struct FileListView: View {
     let files: [FileItem]
-    let searchText: String
+    @Binding var searchText: String
     /// 换目录或可见条目减少时递增/换新，作为 Table 身份触发重建（见 .id 处）
     let tableGeneration: UUID
     @Binding var selectedURLs: Set<URL>
@@ -41,6 +41,8 @@ struct FileListView: View {
     @State private var renameTarget: URL?
     @State private var renameText = ""
     @FocusState private var renameFieldFocused: Bool
+    /// 需要弹窗提示的失败原因（句完整的话）；非空即弹窗，重命名失败时保留编辑态供用户修改
+    @State private var failureMessage: String?
 
     /// 刚新建、等列表刷新出来后进入重命名的文件夹
     @State private var pendingRename: URL?
@@ -187,6 +189,14 @@ struct FileListView: View {
                 .allowsHitTesting(false)
             }
         }
+        .alert(
+            "操作失败",
+            isPresented: Binding(get: { failureMessage != nil }, set: { if !$0 { failureMessage = nil } })
+        ) {
+            Button("好") {}
+        } message: {
+            Text(failureMessage ?? "")
+        }
     }
 
     /// 行：拖出（itemProvider）与拖入（行上 / 行间）
@@ -281,12 +291,18 @@ struct FileListView: View {
         guard isAwaitingRows else { return }
         isAwaitingRows = false
         // 新建的文件夹出现在列表里后：选中、滚到可见、进入重命名
-        if let target = pendingRename,
-           let item = files.first(where: { $0.url.standardizedFileURL.path == target.standardizedFileURL.path }) {
-            pendingRename = nil
-            scrollTarget = item.url
-            startRename(target: item.url)
-            return
+        if let target = pendingRename {
+            if let item = files.first(where: { $0.url.standardizedFileURL.path == target.standardizedFileURL.path }) {
+                pendingRename = nil
+                scrollTarget = item.url
+                startRename(target: item.url)
+                return
+            }
+            // 行数据里还没有它（列表还在刷新）就等下一次变更；已被搜索过滤掉或磁盘上已不存在则放弃，
+            // 否则 pendingRename 永不消费，下面「始终有光标」的自动落位也跟着失效
+            if !searchText.isEmpty || !FileManager.default.fileExists(atPath: target.path) {
+                pendingRename = nil
+            }
         }
         // 始终有光标：进入目录等导致无选中时落在第一项，长按 → / l 才能一路进入下去（方向键与 Vim 一致）
         if selectedURLs.isEmpty, pendingRename == nil, let first = sortedFiles.first {
@@ -714,12 +730,20 @@ struct FileListView: View {
     }
 
     private func commitRename() {
-        let trimmed = renameText.trimmingCharacters(in: .whitespaces)
-        guard let target = renameTarget,
-              !trimmed.isEmpty,
-              fsService.isValidFileName(trimmed),
-              trimmed != target.lastPathComponent else {
+        // 弹窗期间不改名：弹窗抢走输入框焦点会再触发一次 onChange 提交，别让它重试或覆盖提示
+        guard failureMessage == nil else { return }
+        guard let target = renameTarget else {
             cancelRename()
+            return
+        }
+        let trimmed = renameText.trimmingCharacters(in: .whitespaces)
+        // 空名或没改名等同取消；非法字符与落盘失败弹窗提示并保留编辑态，用户可改完再提交
+        guard !trimmed.isEmpty, trimmed != target.lastPathComponent else {
+            cancelRename()
+            return
+        }
+        guard fsService.isValidFileName(trimmed) else {
+            failureMessage = "「\(trimmed)」不能作为文件名：名称不能包含「/」或「:」，也不能是「.」或「..」。"
             return
         }
         do {
@@ -727,10 +751,10 @@ struct FileListView: View {
             selectedURLs.remove(target)
             selectedURLs.insert(newURL)
             onRefresh()
+            cancelRename()
         } catch {
-            print("重命名失败: \(error)")
+            failureMessage = "无法把「\(target.lastPathComponent)」重命名为「\(trimmed)」：\(error.localizedDescription)"
         }
-        cancelRename()
     }
 
     private func cancelRename() {
@@ -743,12 +767,14 @@ struct FileListView: View {
     /// Finder 式新建：直接建「未命名文件夹」，列表刷新出来后进入行内重命名
     private func startCreateFolder() {
         guard !inZip else { return NSSound.beep() }
+        // 清掉搜索过滤：新文件夹只有出现在列表里才能被选中并进入行内重命名
+        if !searchText.isEmpty { searchText = "" }
         do {
             pendingRename = try fsService.createUntitledFolder(in: currentURL)
             onRefresh()
         } catch {
             NSSound.beep()
-            print("创建文件夹失败: \(error)")
+            failureMessage = "无法在当前目录新建文件夹：\(error.localizedDescription)"
         }
     }
 

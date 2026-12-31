@@ -2,8 +2,10 @@ import Foundation
 import Observation
 
 /// 单个文件面板的状态（双栏模式下每栏一份）— 含「上一级/下一级」目录层级导航
+/// @MainActor：UI 共享的 @Observable 状态统一在主线程读写（与 TreeNode 一致）；
 /// @Observable：每栏独立模型，选中/搜索等高频变化只失效真正读取它的视图，
 /// 不再因为改写 `@State [Pane]` 数组而让整窗（含另一栏）重算
+@MainActor
 @Observable
 final class Pane {
     // MARK: - 状态
@@ -67,8 +69,14 @@ final class Pane {
             return
         }
         let parent = url.deletingLastPathComponent()
-        if parent.standardizedFileURL == currentURL.standardizedFileURL {
-            selectedURLs = [files.first { $0.url.standardizedFileURL == url.standardizedFileURL }?.url ?? url]
+        // 目录 URL 的尾部斜杠会让 == 判不等（deletingLastPathComponent 产出带目录标记的 URL），
+        // 统一按标准化路径比：否则「在当前目录里打开文件」会走 else 分支，
+        // 白白触发一次整目录重载（并清掉搜索词）
+        if parent.standardizedFileURL.path == currentURL.standardizedFileURL.path {
+            // 只选列表里真实存在的行：列表还没加载完时不造一个选不中任何行的 URL
+            // （否则状态栏「已选 N 个」与可见行对不上）
+            selectedURLs = files.first { $0.url.standardizedFileURL == url.standardizedFileURL }
+                .map { [$0.url] } ?? []
         } else {
             pendingSelection = url
             navigate(to: parent)

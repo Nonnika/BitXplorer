@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 命令面板的批量改名：`%s/路径/目标/替换`，把文件名中的目标文字替换掉，如 `%s/.\/1.png/$FILENAME/1+$FILENAME` 把 1.png 改为 1+1.png
@@ -112,7 +113,7 @@ struct TextReplace: Hashable, Sendable {
 
     private static func readVariable(_ s: inout Substring) throws(ParseError) -> Piece {
         if s.first == "(" { return .command(try readGroup(&s)) }
-        let name = String(s.prefix { $0.isASCII && ($0.isLetter || $0 == "_") })
+        let name = String(s.prefix { $0.isASCII && $0.isLetter })
         s.removeFirst(name.count)
         switch name {
         case "FILENAME": return .fileName
@@ -256,7 +257,7 @@ struct TextReplace: Hashable, Sendable {
         return rename(urls, now: now, write: write)
     }
 
-    /// 对给定文件逐个算出新名字（文件夹跳过），`write` 为真时改名
+    /// 对给定文件先按路径排序做确定性规划（冲突基于批次起始的磁盘快照），`write` 为真时再按计划执行改名
     func rename(_ urls: [URL], now: Date = .now, write: Bool) -> [Change] {
         let fm = FileManager.default
         let components = Calendar.current.dateComponents([.year, .month, .day], from: now)
@@ -268,7 +269,18 @@ struct TextReplace: Hashable, Sendable {
             ? nil
             : (try? NSRegularExpression(pattern: targetPattern(fileName: "", now: now, components: components)))
         var seen = Set<URL>(), taken = Set<String>(), changes: [Change] = []
-        for url in urls where !Task.isCancelled {
+        var caseSensitiveCache: [String: Bool] = [:]
+        func volumeIsCaseSensitive(_ url: URL) -> Bool {
+            let dir = url.deletingLastPathComponent().path
+            if let cached = caseSensitiveCache[dir] { return cached }
+            let sensitive = (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+                .volumeSupportsCaseSensitiveNames ?? false
+            caseSensitiveCache[dir] = sensitive
+            return sensitive
+        }
+        let ordered = urls.sorted { $0.standardizedFileURL.path < $1.standardizedFileURL.path }
+        for url in ordered {
+            if Task.isCancelled { break }
             guard seen.insert(url.standardizedFileURL).inserted, !Self.isFolder(url) else { continue }
             let name = url.lastPathComponent
             let newName: String
@@ -279,21 +291,41 @@ struct TextReplace: Hashable, Sendable {
             }
             guard newName != name else { continue }
             let destination = url.deletingLastPathComponent().appendingPathComponent(newName)
-            // 文件系统多不区分大小写：只改大小写（a.png → A.png）不算重名
-            let key = destination.path.lowercased()
+            let key = volumeIsCaseSensitive(url) ? destination.path : destination.path.lowercased()
             var change = Change(url: url, newName: newName)
             if newName.isEmpty || newName.contains("/") || newName.contains(":") || newName == "." || newName == ".." {
                 change.problem = "名称不合法"
-            } else if !taken.insert(key).inserted {
+            } else if taken.contains(key) {
                 change.problem = "与同批文件重名"
-            } else if fm.fileExists(atPath: destination.path), key != url.path.lowercased() {
+            } else if fm.fileExists(atPath: destination.path), !Self.isSameEntry(url, destination) {
                 change.problem = "已存在同名文件"
-            } else if write {
-                do { try fm.moveItem(at: url, to: destination) } catch { change.problem = "改名失败" }
+            } else {
+                taken.insert(key)
             }
             changes.append(change)
         }
+        guard write else { return changes }
+        for index in changes.indices where changes[index].problem == nil {
+            if Task.isCancelled { break }
+            let url = changes[index].url
+            let destination = url.deletingLastPathComponent().appendingPathComponent(changes[index].newName)
+            do {
+                try fm.moveItem(at: url, to: destination)
+            } catch {
+                changes[index].problem = "改名失败"
+            }
+        }
         return changes
+    }
+
+    /// 目标是否就是源文件本身（大小写不敏感卷上的仅改大小写），用 inode 身份避免把大小写敏感卷上的真实同名文件当自身
+    private static func isSameEntry(_ source: URL, _ destination: URL) -> Bool {
+        guard source.path.lowercased() == destination.path.lowercased() else { return false }
+        var sourceStat = stat(), destinationStat = stat()
+        guard lstat(source.path, &sourceStat) == 0, lstat(destination.path, &destinationStat) == 0 else {
+            return false
+        }
+        return sourceStat.st_dev == destinationStat.st_dev && sourceStat.st_ino == destinationStat.st_ino
     }
 
     /// 路径是文件夹时跳过（只改文件）

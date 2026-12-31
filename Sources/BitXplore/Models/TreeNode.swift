@@ -13,11 +13,13 @@ final class TreeNode: Identifiable {
     /// 位于 iCloud 云盘（含开启了「桌面与文稿」同步的文件夹），侧边栏右侧显示云标
     private(set) var isICloud: Bool
 
-    /// 子节点；nil 表示还没加载（或加载后为空目录）
+    /// 子节点；nil 表示未加载过、加载失败或是空目录（看 `hasLoadError` 区分失败）
     private(set) var children: [TreeNode]?
     /// 后台加载进行中，视图据此显示加载指示器
     private(set) var isLoading = false
-    /// 已尝试加载过子节点，避免每次展开都重新扫目录
+    /// 上次扫描失败（权限/IO）：不缓存为空目录，再次调用 `loadChildren()` 会重试；视图据此给重试入口
+    private(set) var hasLoadError = false
+    /// 已成功加载过子节点，避免每次展开都重新扫目录（失败不置位，留待重试）
     private var hasLoadedChildren = false
 
     init(
@@ -35,42 +37,66 @@ final class TreeNode: Identifiable {
         self.isICloud = isICloud ?? TreeNode.isICloudPath(url)
     }
 
-    /// 后台扫描子目录（仅目录且只扫一次），顺带用磁盘查询校准自己的 iCloud 标记
+    /// 后台扫描子目录（仅目录；成功过就不重扫，失败后可重试），顺带用磁盘查询校准自己的 iCloud 标记
     func loadChildren() async {
         guard isDirectory, !hasLoadedChildren, !isLoading else { return }
         isLoading = true
+        hasLoadError = false
         defer { isLoading = false }
 
         let targetURL = self.url
-        let result = await Task.detached(priority: .userInitiated) {
-            () -> (children: [(url: URL, isICloud: Bool)], isICloud: Bool) in
-            let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isUbiquitousItemKey]
-            let contents = (try? FileManager.default.contentsOfDirectory(
-                at: targetURL,
-                includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles]
-            )) ?? []
+        let worker = Task.detached(priority: .userInitiated) {
+            TreeNode.scanChildren(of: targetURL)
+        }
+        // 调用方任务被取消（行滚出/收起）时把取消传给扫描任务，让它尽快停下
+        let scan = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        // 取消后不落缓存：下次展开重新扫，不把「没扫完」当成空目录
+        guard !Task.isCancelled else { return }
 
-            var children: [(url: URL, isICloud: Bool)] = []
-            for url in contents {
-                guard !url.lastPathComponent.hasPrefix(".") else { continue }
-                guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                      (values.isDirectory ?? false), !(values.isPackage ?? false) else { continue }
-                let isICloud = values.isUbiquitousItem == true || TreeNode.isICloudPath(url)
-                children.append((url, isICloud))
-            }
-            children.sort {
-                $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
-            }
-            let ownICloud = (try? targetURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
-                || TreeNode.isICloudPath(targetURL)
-            return (children, ownICloud)
-        }.value
-
-        if isICloud != result.isICloud { isICloud = result.isICloud }
-        let loaded = result.children.map { TreeNode(url: $0.url, isICloud: $0.isICloud) }
+        guard let scan else {
+            // 读目录失败（权限/IO）不能冒充空目录：不置 hasLoadedChildren，下次调用会重试
+            hasLoadError = true
+            children = nil
+            return
+        }
+        if isICloud != scan.isICloud { isICloud = scan.isICloud }
+        let loaded = scan.children.map { TreeNode(url: $0.url, isICloud: $0.isICloud) }
         children = loaded.isEmpty ? nil : loaded
         hasLoadedChildren = true
+    }
+
+    /// 后台扫描目录内容；`nil` 表示读目录失败，空数组表示确实是空目录。
+    /// nonisolated：不碰 @MainActor 状态，可以整个放到 detached 任务里跑。
+    private nonisolated static func scanChildren(
+        of targetURL: URL
+    ) -> (children: [(url: URL, isICloud: Bool)], isICloud: Bool)? {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isUbiquitousItemKey]
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: targetURL,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        var children: [(url: URL, isICloud: Bool)] = []
+        for url in contents {
+            // 目录很大时一个取消就能提前结束扫描
+            if Task.isCancelled { return nil }
+            guard !url.lastPathComponent.hasPrefix(".") else { continue }
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                  (values.isDirectory ?? false), !(values.isPackage ?? false) else { continue }
+            let isICloud = values.isUbiquitousItem == true || TreeNode.isICloudPath(url)
+            children.append((url, isICloud))
+        }
+        children.sort {
+            $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
+        }
+        let ownICloud = (try? targetURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
+            || TreeNode.isICloudPath(targetURL)
+        return (children, ownICloud)
     }
 
     /// 侧边栏的四个默认根节点：个人目录、应用程序、用户、磁盘根
@@ -131,7 +157,8 @@ struct SidebarFavorite: Codable, Hashable, Sendable {
     /// 加入（已存在则不重复）；index 为插入位置，nil 追加到末尾
     static func adding(_ urls: [URL], to data: Data, at index: Int? = nil) -> Data {
         var list = decode(data)
-        var position = min(index ?? list.count, list.count)
+        // 下界也要夹：insert(at:) 传负数会直接 trap
+        var position = max(0, min(index ?? list.count, list.count))
         for url in urls {
             let path = url.standardizedFileURL.path
             guard !list.contains(where: { $0.path == path }) else { continue }

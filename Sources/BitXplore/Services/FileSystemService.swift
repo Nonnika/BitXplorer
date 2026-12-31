@@ -238,6 +238,7 @@ final class FileSystemService: Sendable {
     }
 
     /// 在 Finder 中打开文件夹
+    @MainActor
     func openInFinder(_ url: URL) {
         NSWorkspace.shared.open(url)
     }
@@ -279,7 +280,8 @@ final class FileSystemService: Sendable {
     }
 
     /// 会话级缓存：共享服务扩展列表在一次运行中基本不变，右键菜单每次构建无需重新枚举
-    private nonisolated(unsafe) static let sharingServicesCache: NSCache<NSString, NSArray> = {
+    @MainActor
+    private static let sharingServicesCache: NSCache<NSString, NSArray> = {
         let cache = NSCache<NSString, NSArray>()
         cache.countLimit = 16
         return cache
@@ -296,6 +298,7 @@ final class FileSystemService: Sendable {
     }
 
     /// 复制文本到剪贴板（多个路径/名称按行拼接）
+    @MainActor
     func copyToPasteboard(_ string: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -305,6 +308,7 @@ final class FileSystemService: Sendable {
     // MARK: - 打开方式 / 终端
 
     /// 能打开该文件的 App，默认 App 排第一；zip 包内条目不在磁盘上，按扩展名类型查询
+    @MainActor
     func applications(toOpen url: URL) -> [URL] {
         let onDisk = FileManager.default.fileExists(atPath: url.path)
         // 按 (路径, 是否在磁盘) 缓存：zip 包内条目与同名磁盘文件的结果不同
@@ -322,7 +326,8 @@ final class FileSystemService: Sendable {
     }
 
     /// 打开方式结果缓存（会话级）：新装 App 后重启生效，避免每次右键都做两次 LaunchServices 查询
-    private nonisolated(unsafe) static let applicationsCache: NSCache<NSString, NSArray> = {
+    @MainActor
+    private static let applicationsCache: NSCache<NSString, NSArray> = {
         let cache = NSCache<NSString, NSArray>()
         cache.countLimit = 64
         return cache
@@ -351,11 +356,12 @@ final class FileSystemService: Sendable {
     ]
 
     /// 本机已安装的终端 App（机器级常量：首次查询后缓存一次，安装新终端后重启生效）
+    @MainActor
     func installedTerminals() -> [URL] {
         Self.cachedTerminals
     }
 
-    private static let cachedTerminals: [URL] = terminals.compactMap {
+    @MainActor private static let cachedTerminals: [URL] = terminals.compactMap {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.bundleID)
     }
 
@@ -375,13 +381,22 @@ final class FileSystemService: Sendable {
 
     // MARK: - 副本 / 压缩 / 解压
 
-    /// 创建副本（「xxx 副本」「xxx 副本 2」…），返回新 URL
+    /// 创建副本（「xxx 副本」「xxx 副本 2」…），返回新 URL；失败项跳过并弹窗提示
     @discardableResult
     func duplicate(_ urls: [URL]) -> [URL] {
-        urls.compactMap { url in
+        var copies: [URL] = []
+        var failures: [OperationFailure] = []
+        for url in urls {
             let dest = nextAvailableName(for: url, in: url.deletingLastPathComponent())
-            return (try? FileManager.default.copyItem(at: url, to: dest)) != nil ? dest : nil
+            do {
+                try FileManager.default.copyItem(at: url, to: dest)
+                copies.append(dest)
+            } catch {
+                failures.append(OperationFailure(name: url.lastPathComponent, message: error.localizedDescription))
+            }
         }
+        if !failures.isEmpty { Self.presentFailure(title: "无法创建副本", failures: failures) }
+        return copies
     }
 
     /// 压缩为 zip（单项「名称.zip」，多项「归档.zip」），放在同一目录；返回生成的文件
@@ -393,7 +408,17 @@ final class FileSystemService: Sendable {
         let dest = uniqueURL(name, in: dir)
         // -y 保留符号链接；-- 之后都是文件名
         let arguments = ["-r", "-y", "-q", dest.path, "--"] + urls.map(\.lastPathComponent)
-        return run("/usr/bin/zip", arguments, in: dir) ? dest : nil
+        guard let status = run("/usr/bin/zip", arguments, in: dir) else {
+            Self.presentFailure(title: "无法压缩", name: dest.lastPathComponent, message: "无法启动 zip 工具")
+            return nil
+        }
+        guard status == 0 else {
+            // 失败的半成品归档不留：唯一命名保证 dest 此前不存在
+            try? FileManager.default.removeItem(at: dest)
+            Self.presentFailure(title: "无法压缩", name: dest.lastPathComponent, message: "zip 退出码 \(status)")
+            return nil
+        }
+        return dest
     }
 
     /// 解压到同目录（同「归档实用工具」）：包内只有一个顶层项目时直接放出该项目，
@@ -403,7 +428,14 @@ final class FileSystemService: Sendable {
         let dir = zip.deletingLastPathComponent()
         let temp = dir.appendingPathComponent(".BitXplore-unzip-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: temp) }
-        guard run("/usr/bin/ditto", ["-x", "-k", zip.path, temp.path]) else { return nil }
+        guard let status = run("/usr/bin/ditto", ["-x", "-k", zip.path, temp.path]) else {
+            Self.presentFailure(title: "无法解压", name: zip.lastPathComponent, message: "无法启动 ditto 工具")
+            return nil
+        }
+        guard status == 0 else {
+            Self.presentFailure(title: "无法解压", name: zip.lastPathComponent, message: "ditto 退出码 \(status)")
+            return nil
+        }
 
         let items = ((try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.lastPathComponent != "__MACOSX" }
@@ -411,7 +443,14 @@ final class FileSystemService: Sendable {
             ? (items[0], items[0].lastPathComponent)
             : (temp, zip.deletingPathExtension().lastPathComponent)
         let dest = uniqueURL(name, in: dir)
-        return (try? FileManager.default.moveItem(at: source, to: dest)) != nil ? dest : nil
+        do {
+            try FileManager.default.moveItem(at: source, to: dest)
+            return dest
+        } catch {
+            Self.presentFailure(title: "无法解压", name: zip.lastPathComponent,
+                                message: error.localizedDescription)
+            return nil
+        }
     }
 
     /// Finder 式不重名：「名称」「名称 2」「名称 3」…
@@ -427,14 +466,15 @@ final class FileSystemService: Sendable {
         return candidate
     }
 
-    private func run(_ tool: String, _ arguments: [String], in dir: URL? = nil) -> Bool {
+    /// 运行外部工具并等待退出；返回退出码，工具无法启动时返回 nil
+    private func run(_ tool: String, _ arguments: [String], in dir: URL? = nil) -> Int32? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
         process.currentDirectoryURL = dir
-        guard (try? process.run()) != nil else { return false }
+        guard (try? process.run()) != nil else { return nil }
         process.waitUntilExit()
-        return process.terminationStatus == 0
+        return process.terminationStatus
     }
 
     /// 新建「未命名文件夹」（重名则「未命名文件夹 2」…）
@@ -456,14 +496,16 @@ final class FileSystemService: Sendable {
     @MainActor
     @discardableResult
     func pasteItems(_ urls: [URL], to destination: URL, isCut: Bool) async -> Bool {
-        let conflictNames = urls.compactMap { url -> String? in
-            let dest = destination.appendingPathComponent(url.lastPathComponent)
-            return FileManager.default.fileExists(atPath: dest.path) ? url.lastPathComponent : nil
+        // 同名冲突去重（剪贴板里可能有不同目录的同名项），保持原顺序供弹窗展示
+        var conflictNames: [String] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            let dest = destination.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: dest.path), !conflictNames.contains(name) {
+                conflictNames.append(name)
+            }
         }
-
-        var replaceNames: Set<String> = []
-        var renameConflicts = false
-        var skipNames: Set<String> = []
+        var conflictAction: ConflictAction = .skip
 
         if !conflictNames.isEmpty {
             let alert = NSAlert()
@@ -484,58 +526,100 @@ final class FileSystemService: Sendable {
 
             switch alert.runModal() {
             case .alertFirstButtonReturn:
-                replaceNames = Set(conflictNames)
+                conflictAction = .replace
             case .alertSecondButtonReturn:
-                if isCut {
-                    skipNames = Set(conflictNames)
-                } else {
-                    renameConflicts = true
-                }
+                conflictAction = isCut ? .skip : .keepBoth
             default:
                 if isCut { return false } // 取消：什么都不做
-                skipNames = Set(conflictNames)
+                conflictAction = .skip
             }
         }
 
         // 文件 I/O 放到后台，避免大文件/大目录复制时卡住主线程
-        let replace = replaceNames, skip = skipNames, rename = renameConflicts
-        let executedAny = await Task.detached(priority: .userInitiated) { [self] in
-            let destPath = destination.standardizedFileURL.path
-            var executedAny = false
-            for url in urls {
-                let name = url.lastPathComponent
-                if skip.contains(name) { continue }
-                // 剪切到原目录：无意义，跳过
-                if isCut && url.deletingLastPathComponent().standardizedFileURL.path == destPath { continue }
-                // 目标目录在源目录内部（含相同）：复制/移动目录进自身会无限递归，跳过
-                let srcPath = url.standardizedFileURL.path
-                if destPath == srcPath || destPath.hasPrefix(srcPath + "/") { continue }
+        let conflicts = Set(conflictNames)
+        let action = conflictAction
+        let result = await Task.detached(priority: .userInitiated) { [self] in
+            executePaste(urls, to: destination, isCut: isCut, conflictNames: conflicts, conflictAction: action)
+        }.value
+        if !result.failures.isEmpty {
+            Self.showFailureAlert(title: "无法粘贴", failures: result.failures)
+        }
+        return isCut && result.completed > 0
+    }
 
-                var dest = destination.appendingPathComponent(name)
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    if replace.contains(name) {
-                        try? FileManager.default.removeItem(at: dest)
-                    } else if rename {
-                        dest = nextAvailableName(for: url, in: destination)
-                    } else {
-                        continue
-                    }
-                }
-                do {
-                    if isCut {
-                        try FileManager.default.moveItem(at: url, to: dest)
-                    } else {
-                        try FileManager.default.copyItem(at: url, to: dest)
-                    }
-                    executedAny = true
-                } catch {
-                    // 单项失败跳过，继续处理下一项；错误信息留作诊断
-                    print("粘贴失败 \(url.lastPathComponent): \(error)")
+    /// 执行粘贴的文件 I/O（不弹窗，供 pasteItems 与自检复用）。
+    /// 同目录复制粘贴时目标就是源本身：替换分支直接跳过，绝不移除源；
+    /// 替换已存在的目标走 replaceItemAt 原子替换，失败时原目标与源都保持原样。
+    func executePaste(_ urls: [URL],
+                      to destination: URL,
+                      isCut: Bool,
+                      conflictNames: Set<String>,
+                      conflictAction: ConflictAction) -> PasteResult {
+        let fm = FileManager.default
+        let destPath = destination.standardizedFileURL.path
+        var result = PasteResult()
+        for url in urls {
+            let name = url.lastPathComponent
+            if conflictNames.contains(name), conflictAction == .skip { continue }
+            // 剪切到原目录：无意义，跳过
+            if isCut && url.deletingLastPathComponent().standardizedFileURL.path == destPath { continue }
+            // 目标目录在源目录内部（含相同）：复制/移动目录进自身会无限递归，跳过
+            let srcPath = url.standardizedFileURL.path
+            if destPath == srcPath || destPath.hasPrefix(srcPath + "/") { continue }
+
+            var dest = destination.appendingPathComponent(name)
+            var replacing = false
+            if fm.fileExists(atPath: dest.path) {
+                if conflictAction == .keepBoth {
+                    dest = nextAvailableName(for: url, in: destination)
+                } else if conflictAction == .replace && conflictNames.contains(name) {
+                    // 同目录「复制 → 粘贴」：目标就是源本身，替换等于删源，直接跳过
+                    if isSameItem(url, dest) { continue }
+                    replacing = true
+                } else {
+                    continue
                 }
             }
-            return executedAny
-        }.value
-        return isCut && executedAny
+            do {
+                if replacing {
+                    try replaceItem(at: dest, with: url, isCut: isCut)
+                } else if isCut {
+                    try fm.moveItem(at: url, to: dest)
+                } else {
+                    try fm.copyItem(at: url, to: dest)
+                }
+                result.completed += 1
+            } catch {
+                result.failures.append(OperationFailure(name: name, message: error.localizedDescription))
+            }
+        }
+        return result
+    }
+
+    /// 用源项替换已存在的目标项：复制先落到目标旁的临时项再原子替换；剪切由 replaceItemAt 直接移入。
+    /// 任一步失败都保留原目标（旧实现先 removeItem 目标，复制失败就丢数据）
+    private func replaceItem(at dest: URL, with source: URL, isCut: Bool) throws {
+        let fm = FileManager.default
+        if isCut {
+            _ = try fm.replaceItemAt(dest, withItemAt: source)
+            return
+        }
+        let staging = dest.deletingLastPathComponent()
+            .appendingPathComponent(".BitXplore-paste-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(at: source, to: staging)
+            _ = try fm.replaceItemAt(dest, withItemAt: staging)
+        } catch {
+            try? fm.removeItem(at: staging)
+            throw error
+        }
+    }
+
+    /// 两个 URL 是否指向同一个磁盘项（同目录粘贴时目标就是源本身）
+    private func isSameItem(_ a: URL, _ b: URL) -> Bool {
+        a.standardizedFileURL.path == b.standardizedFileURL.path
+            || a.resolvingSymlinksInPath().standardizedFileURL.path
+                == b.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     /// 拖放落下。目标在 zip 内（或就是 zip 文件）则加入压缩包；
@@ -599,6 +683,53 @@ final class FileSystemService: Sendable {
             n += 1
         }
         return candidate
+    }
+
+    // MARK: - 失败提示
+
+    /// 单个失败项（名称 + 原因），供弹窗与自检使用
+    struct OperationFailure: Sendable {
+        let name: String
+        let message: String
+    }
+
+    /// 同名冲突的处理方式
+    enum ConflictAction: Sendable {
+        case replace
+        case keepBoth
+        case skip
+    }
+
+    /// 粘贴执行结果：实际完成的项目数与失败项
+    struct PasteResult: Sendable {
+        var completed = 0
+        var failures: [OperationFailure] = []
+    }
+
+    /// 在主线程弹出失败提示；详情最多列 3 条
+    @MainActor
+    private static func showFailureAlert(title: String, failures: [OperationFailure]) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = failureDetail(failures)
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+
+    /// 文件 I/O 常在后台线程执行：把失败提示投递到主线程弹窗
+    private static func presentFailure(title: String, failures: [OperationFailure]) {
+        Task { @MainActor in showFailureAlert(title: title, failures: failures) }
+    }
+
+    /// 单条失败项的便捷入口（失败也不能吞：带原因弹窗提示）
+    private static func presentFailure(title: String, name: String, message: String) {
+        presentFailure(title: title, failures: [OperationFailure(name: name, message: message)])
+    }
+
+    /// 失败列表的正文文案
+    private static func failureDetail(_ failures: [OperationFailure]) -> String {
+        let shown = failures.prefix(3).map { "「\($0.name)」：\($0.message)" }.joined(separator: "\n")
+        return failures.count > 3 ? shown + "\n… 共 \(failures.count) 项" : shown
     }
 
     /// 验证文件名是否合法（macOS 文件名仅禁 "/": 和 "." ".."）

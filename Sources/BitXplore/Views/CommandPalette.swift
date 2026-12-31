@@ -27,9 +27,15 @@ struct CommandPalette: View {
     @State private var hasReplaced = false
     /// 一次输入解析的全部结果：text 变化时算一次，body 反复求值不再重复 parse / 编译正则
     @State private var parsed = PaletteInput()
+    /// 正在执行的落盘改名任务：输入变化 / 切目录 / 面板关闭时取消，旧结果不覆盖新状态
+    @State private var applyTask: Task<Void, Never>?
+    /// 是否正在落盘改名（与搜索/预览的 isSearching 分开，避免旧任务回落污染）
+    @State private var isApplying = false
 
     /// 搜索结果上限：只展示前 N 条，避免大目录全量渲染
     private nonisolated static let maxMatches = 50
+    /// `$(命令)` 内嵌搜索最多取用的匹配数：上限避免宽泛模式在 home 下全量物化/排序
+    private nonisolated static let maxCommandMatches = 1000
 
     // MARK: - 派生解析结果
 
@@ -64,11 +70,11 @@ struct CommandPalette: View {
         return FileSearch.parse(trimmed.dropFirst())
     }
 
-    /// `$(…)` 内嵌命令的结果：文件搜索取全部匹配，路径取其本身
+    /// `$(命令)` 内嵌命令的结果：文件搜索取前若干匹配（有上限，避免全量物化），路径取其本身
     nonisolated static func files(for command: String, base: URL) throws(TextReplace.ParseError) -> [URL] {
         switch searchQuery(command) {
         case .success(let search)?:
-            return search.find(in: base, limit: .max)
+            return search.find(in: base, limit: Self.maxCommandMatches)
         case .failure(let error)?:
             throw .invalid(error.message)
         case nil:
@@ -99,7 +105,7 @@ struct CommandPalette: View {
                         highlighted = min(max(highlighted + delta, 0), matches.count - 1)
                         return true
                     },
-                    onCancel: { isPresented = false }
+                    onCancel: closePalette
                 )
             }
             .padding(14)
@@ -128,13 +134,18 @@ struct CommandPalette: View {
             isFocused = true
             parsed = PaletteInput(text: text, base: currentURL)
         }
-        .onExitCommand { isPresented = false }
+        .onExitCommand { closePalette() }
         .onChange(of: text) {
+            cancelApply()
+            hasReplaced = false
             parsed = PaletteInput(text: text, base: currentURL)
         }
         .onChange(of: currentURL) {
+            cancelApply()
+            hasReplaced = false
             parsed = PaletteInput(text: text, base: currentURL)
         }
+        .onDisappear { cancelApply() }
         .task(id: search) { await runSearch() }
         .task(id: replaceOp) { await runPreview() }
     }
@@ -208,7 +219,7 @@ struct CommandPalette: View {
         let ok = changes.count - skipped
         let skipNote = skipped == 0 ? "" : "，\(skipped) 个跳过"
         if hasReplaced { return "已重命名 \(ok) 个文件\(skipNote)，回车关闭" }
-        if isSearching { return "正在改名…" }
+        if isApplying || isSearching { return "正在改名…" }
         return ok == 0 ? "没有可改名的文件" : "回车重命名 \(ok) 个文件\(skipNote)"
     }
 
@@ -358,19 +369,18 @@ struct CommandPalette: View {
         defer { isSearching = false }
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled else { return }
-        let worker = performReplace(op, write: false)
-        let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        let result = await replaceResult(op, write: false)
         guard !Task.isCancelled else { return }
         show(result)
     }
 
-    /// 在后台线程跑改名；`write = false` 只出预览，`true` 才真正落盘
-    private func performReplace(
+    /// 在后台线程跑改名；`write = false` 只出预览，`true` 才真正落盘。取消会传给后台任务，批内剩余文件不再改
+    private func replaceResult(
         _ op: TextReplace,
         write: Bool
-    ) -> Task<Result<[TextReplace.Change], TextReplace.ParseError>, Never> {
+    ) async -> Result<[TextReplace.Change], TextReplace.ParseError> {
         let base = currentURL
-        return Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: .userInitiated) {
             Result { () throws(TextReplace.ParseError) in
                 try op.run(
                     write: write,
@@ -379,6 +389,28 @@ struct CommandPalette: View {
                 )
             }
         }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
+    /// 取消进行中的落盘改名（输入变化、切目录或面板关闭时调用）
+    private func cancelApply() {
+        guard let task = applyTask else { return }
+        task.cancel()
+        applyTask = nil
+        isApplying = false
+    }
+
+    /// 关闭面板：落盘改名进行中时不静默关闭，等结果展示后再关
+    private func closePalette() {
+        guard !isApplying else {
+            NSSound.beep()
+            return
+        }
+        isPresented = false
     }
 
     /// 把改名结果落到状态里：成功写列表，失败写错误信息
@@ -396,14 +428,18 @@ struct CommandPalette: View {
                 isPresented = false
                 return
             }
-            guard let op = replaceOp, changes.contains(where: { $0.problem == nil }), !isSearching else {
+            guard let op = replaceOp, changes.contains(where: { $0.problem == nil }),
+                  !isSearching, !isApplying else {
                 NSSound.beep()
                 return
             }
-            isSearching = true
-            Task {
-                let result = await performReplace(op, write: true).value
-                isSearching = false
+            applyTask?.cancel()
+            isApplying = true
+            applyTask = Task {
+                let result = await replaceResult(op, write: true)
+                guard !Task.isCancelled, applyTask != nil else { return }
+                applyTask = nil
+                isApplying = false
                 hasReplaced = true
                 show(result)
             }

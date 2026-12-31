@@ -18,6 +18,7 @@ swiftc \
     Sources/BitXplore/Services/ZipArchive.swift \
     Sources/BitXplore/Services/FileSystemService.swift \
     Sources/BitXplore/Models/FileItem.swift \
+    scripts/zip_check/archive_checks.swift \
     scripts/zip_check/main.swift \
     -o "$T/zip_check"
 "$T/zip_check" "$T"

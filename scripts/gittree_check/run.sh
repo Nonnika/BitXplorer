@@ -34,6 +34,10 @@ g "$T/repo" merge -q --no-ff feature -m "merge feature"
 g "$T/repo" rm -q b.txt && g "$T/repo" commit -qm "remove b"
 echo revised >> "$T/repo/renamed.txt" && g "$T/repo" commit -qam "edit renamed"
 echo 中文 > "$T/repo/中文名.txt"
+# 引号/反斜杠/制表符路径：git 在非 -z 模式下会把它们 C 引号转义，这里用来回归 -z 解析
+printf q > "$T/repo/back\\slash.txt"
+printf q > "$T/repo/quo\"te.txt"
+printf q > "$T/repo/ta	b.txt"
 g "$T/repo" add -A && g "$T/repo" commit -qm "add chinese name"
 
 # 空仓库：init 后还没有任何提交

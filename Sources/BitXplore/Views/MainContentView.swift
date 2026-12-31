@@ -222,6 +222,13 @@ struct MainContentView: View {
     /// 分栏占比范围，保证两栏都留有可用宽度
     static func clampSplit(_ fraction: CGFloat) -> CGFloat { min(max(fraction, 0.2), 0.8) }
 
+    /// 鼠标按下激活某栏：切活动栏并请求把键盘焦点交给它，避免高亮栏与按键作用对象（第一响应者）脱节
+    private func activate(_ index: Int) {
+        guard activePane != index else { return }
+        activePane = index
+        focusRequest += 1
+    }
+
     /// 右侧 Git 面板宽度范围：至少 200pt，且给左边的文件栏留下 320pt
     static func clampGitTreeWidth(_ width: CGFloat, available: CGFloat) -> CGFloat {
         min(max(width, 200), max(200, available - 320))
@@ -231,7 +238,7 @@ struct MainContentView: View {
         PaneView(
             pane: panes[index],
             isActive: isDualPane && activePane == index,
-            onActivate: { activePane = index },
+            onActivate: { activate(index) },
             onSwitch: { target in
                 guard isDualPane else { return false }
                 activePane = target
@@ -309,32 +316,37 @@ struct PaneView: View {
     }
 
     var body: some View {
-        Group {
-            if isLoading && pane.files.isEmpty {
-                ProgressView("正在加载...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                FileListView(
-                    files: displayedFiles,
-                    searchText: pane.searchText,
-                    tableGeneration: pane.tableGeneration,
-                    selectedURLs: $pane.selectedURLs,
-                    clipboardURLs: $clipboardURLs,
-                    clipboardIsCut: $clipboardIsCut,
-                    currentURL: $pane.currentURL,
-                    showHiddenFiles: $showHiddenFiles,
-                    onNavigate: { pane.navigate(to: $0) },
-                    fsService: fsService,
-                    onRefresh: { loadFiles(clearSelection: false) },
-                    newFolderTrigger: pane.newFolderTrigger,
-                    renameTrigger: pane.renameTrigger,
-                    onOpenInOtherPane: onOpenInOtherPane,
-                    onOpenPalette: onOpenPalette
-                )
-                .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
-                    guard press.modifiers.intersection([.command, .shift, .option, .control]) == .command
-                    else { return .ignored }
-                    return onSwitch(press.key == .leftArrow ? 0 : 1) ? .handled : .ignored
+        // 始终保留 FileListView（不拿加载占位替掉它）：否则分支切换会把它的 @State
+        // （排序列、待改名、正在编辑的名字）随卸载丢掉，空目录里 ⌘N 新建后正好会经历一次重新加载
+        FileListView(
+            files: displayedFiles,
+            searchText: $pane.searchText,
+            tableGeneration: pane.tableGeneration,
+            selectedURLs: $pane.selectedURLs,
+            clipboardURLs: $clipboardURLs,
+            clipboardIsCut: $clipboardIsCut,
+            currentURL: $pane.currentURL,
+            showHiddenFiles: $showHiddenFiles,
+            onNavigate: { pane.navigate(to: $0) },
+            fsService: fsService,
+            onRefresh: { loadFiles(clearSelection: false) },
+            newFolderTrigger: pane.newFolderTrigger,
+            renameTrigger: pane.renameTrigger,
+            onOpenInOtherPane: onOpenInOtherPane,
+            onOpenPalette: onOpenPalette
+        )
+        .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
+            guard press.modifiers.intersection([.command, .shift, .option, .control]) == .command
+            else { return .ignored }
+            return onSwitch(press.key == .leftArrow ? 0 : 1) ? .handled : .ignored
+        }
+        .overlay {
+            // 只在「当前目录还没有属于自己的列表」（首次加载 / 从空目录导航过来）时盖一层占位，
+            // 不让用户对着旧行或空态操作；不卸载 FileListView，见上
+            if isLoading && pane.files.isEmpty && pane.filesURL != pane.currentURL {
+                ZStack {
+                    Rectangle().fill(.background)
+                    ProgressView("正在加载...")
                 }
             }
         }
@@ -510,18 +522,18 @@ struct PaneView: View {
                 operation: { try await worker.value },
                 onCancel: { worker.cancel() }
             )) ?? []
-            // 已被 stopWatcher / 新一轮刷新取代：直接退出，不碰新任务的状态
-            guard run == watcherRun, !Task.isCancelled, token == loadToken else { return }
-            guard watchedURL == pane.currentURL,
-                  watchedURL == pane.filesURL,
-                  updated != pane.files else {
-                if run == watcherRun { watcherReloadTask = nil }
-                return
+            // 已被 stopWatcher（run 变了）/ 新任务取代：引用与状态都归它们，不碰
+            guard run == watcherRun, !Task.isCancelled else { return }
+            // 本轮结果过期（期间有过 loadFiles，loadToken 变了）或无需刷新（已换走 / 内容没变）：
+            // 也必须清掉自己的 watcherReloadTask 引用，否则后续每次事件都卡在
+            // guard watcherReloadTask == nil 上，该目录的自动刷新就永久失效
+            if token == loadToken, watchedURL == pane.currentURL, watchedURL == pane.filesURL,
+               updated != pane.files {
+                let existing = Set(updated.map(\.url))
+                print("[BitXplore] watch \(watchedURL.path): \(pane.files.count) → \(updated.count)")
+                pane.setFiles(updated, for: watchedURL)
+                pane.selectedURLs = pane.selectedURLs.intersection(existing)
             }
-            let existing = Set(updated.map(\.url))
-            print("[BitXplore] watch \(watchedURL.path): \(pane.files.count) → \(updated.count)")
-            pane.setFiles(updated, for: watchedURL)
-            pane.selectedURLs = pane.selectedURLs.intersection(existing)
             watcherReloadTask = nil
             if watcherNeedsReload {
                 watcherNeedsReload = false
@@ -582,10 +594,13 @@ private struct PaneProbe: NSViewRepresentable {
                 else { return }
                 let tables = self.paneTables()
                 // 第一次检查时旧表往往还在且持有焦点，看似成功，替换随后才发生，所以不提前结束。
-                // 之后的检查只在焦点确实丢了（落回窗口或落在已移除的视图上）时介入，不抢用户刚点的边栏
+                // 每次检查只在焦点确实丢了（落回窗口 / 落在已移除的视图上）或还停在某个文件列表
+                // （本栏旧表、另一栏的表，切栏要跟过来）时接管；侧边栏是 NSOutlineView，
+                // 不抢用户刚点的边栏，也不抢工具栏等其它控件
                 let responder = window.firstResponder
                 let lost = responder == nil || responder === window || (responder as? NSView)?.window == nil
-                if tables.count == 1, responder !== tables[0], attempt == 0 || lost {
+                let fileTable = (responder is NSTableView) && !(responder is NSOutlineView)
+                if tables.count == 1, responder !== tables[0], lost || fileTable {
                     window.makeFirstResponder(tables[0])
                 }
                 if attempt + 1 < delays.count { self.claimFocus(request: request, attempt: attempt + 1) }

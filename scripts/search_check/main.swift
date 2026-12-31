@@ -1,4 +1,5 @@
 // 命令面板文件搜索（FileSearch）自检：见 run.sh
+import Darwin
 import Foundation
 
 /// 断言失败时打印原因并以非零码退出
@@ -61,6 +62,25 @@ check(names(parse("测试")!.find(in: i18nRoot, limit: 99)) == ["测试文档.md
 check(names(parse("测试*.md")!.find(in: i18nRoot, limit: 99)) == ["测试文档.md"], "中文通配匹配")
 check(names(parse("*.md")!.find(in: i18nRoot, limit: 99)) == ["README.md", "测试文档.md"],
       "ASCII 通配匹配中文文件名")
+
+// Unicode 大小写折叠：ASCII 字面与 $REGX/非 ASCII 模式语义一致
+check(parse("special")!.matches(name: "ſpecial.txt") && parse("special")!.matches(name: "SPECIAL.TXT"),
+      "ASCII 字面 Unicode 折叠")
+check(parse("kelvin")!.matches(name: "Kelvin.txt"), "ASCII 字面匹配 Kelvin 符号")
+check(parse("$REGX(special)")!.matches(name: "ſpecial.txt"), "正则 Unicode 折叠")
+check(names(parse("special")!.find(in: i18nRoot, limit: 99)).contains("ſpecial.txt"),
+      "遍历：ASCII 字面匹配 Unicode 折叠文件名")
+check(parse("special中")!.matches(name: "ſpecial中"), "非 ASCII 模式走 Foundation 折叠")
+
+// 隐藏项规则：BSD UF_HIDDEN 与 Finder kIsInvisible 共用判定，遍历中都被跳过
+check(FileSearch.isHidden(bsdFlags: UInt32(UF_HIDDEN), finderFlags: 0), "UF_HIDDEN 判定")
+check(FileSearch.isHidden(bsdFlags: 0, finderFlags: 0x4000), "Finder kIsInvisible 判定")
+check(!FileSearch.isHidden(bsdFlags: 0, finderFlags: 0x2000), "kIsAlias 不算隐藏")
+check(names(all.find(in: root, limit: 99))
+      == ["top.md", "sub", "mid.md", "deep", "low.md", "App.app"],
+      "UF_HIDDEN / Finder 不可见项被跳过")
+check(Set(parse("*.md")!.find(in: root, limit: .max).map(\.lastPathComponent))
+      == ["top.md", "mid.md", "low.md"], "limit .max 返回全量匹配")
 
 // 流式输出与 find 一致
 let streamQuery = parse("*.md")!

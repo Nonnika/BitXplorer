@@ -55,6 +55,10 @@ struct SidebarTreeView: View {
                             await node.loadChildren()
                         }
                         .contextMenu {
+                            if node.hasLoadError {
+                                Button("重试加载") { retryLoad(node) }
+                                Divider()
+                            }
                             Button("添加到快速访问") {
                                 favoritesData = SidebarFavorite.adding([node.url], to: favoritesData)
                             }
@@ -95,7 +99,7 @@ struct SidebarTreeView: View {
 
     // MARK: - 行渲染
 
-    /// 单行内容：图标 + 名称，加载中与 iCloud 额外挂状态图标
+    /// 单行内容：图标 + 名称，加载中、加载失败与 iCloud 额外挂状态图标
     private func row(_ node: TreeNode) -> some View {
         HStack(spacing: 6) {
             Label(node.name, systemImage: node.symbolName)
@@ -104,6 +108,23 @@ struct SidebarTreeView: View {
             if node.isLoading {
                 ProgressView()
                     .controlSize(.mini)
+            } else if node.hasLoadError {
+                // 扫描失败（权限 / IO）不冒充空目录：失败标记 + 就地重试入口
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .imageScale(.small)
+                    .foregroundStyle(.orange)
+                    .help("无法读取「\(node.name)」")
+                    .accessibilityHidden(true)
+                Button {
+                    retryLoad(node)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .imageScale(.small)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("重试读取「\(node.name)」")
+                .accessibilityLabel("重试加载「\(node.name)」")
             }
             if node.isICloud {
                 Image(systemName: "icloud")
@@ -112,6 +133,13 @@ struct SidebarTreeView: View {
                     .help("iCloud 云盘")
             }
         }
+    }
+
+    // MARK: - 节点重试
+
+    /// 重新扫描节点子目录：TreeNode 失败时不置已加载标记，再次调用 `loadChildren()` 即重试
+    private func retryLoad(_ node: TreeNode) {
+        Task { await node.loadChildren() }
     }
 
     // MARK: - 快速访问

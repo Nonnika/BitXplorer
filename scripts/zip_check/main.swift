@@ -1,14 +1,6 @@
 // ZipArchive 与压缩/解压/副本/路径解析自检：见 run.sh
 import Foundation
 
-/// 断言失败时打印原因并以非零码退出
-func check(_ ok: Bool, _ what: String, line: Int = #line) {
-    if !ok {
-        print("FAIL line \(line): \(what)")
-        exit(1)
-    }
-}
-
 /// 夹具根目录（由 run.sh 构造后作为参数传入）
 let root = URL(fileURLWithPath: CommandLine.arguments[1])
 /// 把条目列表格式化成「名字 + 目录尾斜杠」并排序，便于比对
@@ -118,5 +110,8 @@ do {
     _ = try ZipArchive.entries(of: root.appendingPathComponent("broken.zip"))
     check(false, "损坏 zip 应抛错")
 } catch {}
+
+// ZipArchive 畸形输入与回归：ZIP64 越界、CRC32/大小上限、失败清理、prune、add 替换
+try runArchiveChecks(root: root)
 
 print("zip_check OK")

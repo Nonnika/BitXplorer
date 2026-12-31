@@ -30,6 +30,8 @@ enum CommandSyntax {
 
 private struct Highlighter {
     typealias Kind = CommandSyntax.Kind
+    /// `%s` 或「神奇重命名」字段角色，用于校验变量的合法位置
+    enum ReplaceField { case path, target, replacement }
     let chars: [Character]
     var tokens: [CommandSyntax.Token] = []
 
@@ -73,12 +75,21 @@ private struct Highlighter {
         add(start, start + 1, .separator)
         var i = start + 1
         let nameEnd = chars[i..<end].firstIndex(of: "/") ?? end
-        if String(chars[i..<nameEnd]).hasPrefix("$REGX(") {
-            // 整段正则：结尾的 ) 之前都是表达式
-            let close = chars[nameEnd - 1] == ")" && nameEnd - i > 6 ? nameEnd - 1 : nameEnd
-            add(i, i + 6, .variable)
-            group(i + 5, close) { _ in .argument }
-            add(close, nameEnd, .variable)
+        let name = String(chars[i..<nameEnd])
+        if name.hasPrefix("$REGX(") {
+            // 整段正则：结尾的 ) 之前都是表达式；形状或正则不合法时整段标红
+            let shapeValid = name.hasSuffix(")") && name.count > 6
+            let pattern = shapeValid ? String(name.dropFirst(6).dropLast()) : ""
+            let regexValid = shapeValid
+                && (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)) != nil
+            if regexValid {
+                let close = nameEnd - 1
+                add(i, i + 6, .variable)
+                group(i + 5, close) { _ in .argument }
+                add(close, nameEnd, .variable)
+            } else {
+                add(i, nameEnd, .error)
+            }
             i = nameEnd
         }
         while i < end, chars[i] != "/" {
@@ -90,6 +101,7 @@ private struct Highlighter {
             if chars[i] == "*" { add(i, i + 1, .wildcard) }
             i += 1
         }
+        var hasSeenScope = false, hasSeenKind = false
         while i < end {
             add(i, i + 1, .separator)
             i += 1
@@ -97,8 +109,19 @@ private struct Highlighter {
             while i < end, chars[i] != "/" { i += 1 }
             let option = String(chars[s..<i]).trimmingCharacters(in: .whitespaces).lowercased()
             guard !option.isEmpty else { continue }
-            let isValid = ["g", "f", "d"].contains(option)
-                || (option.hasPrefix("d:") && (Int(option.dropFirst(2)) ?? 0) >= 1)
+            let isValid: Bool
+            if option == "g" {
+                isValid = !hasSeenScope
+                if isValid { hasSeenScope = true }
+            } else if option == "f" || option == "d" {
+                isValid = !hasSeenKind
+                if isValid { hasSeenKind = true }
+            } else if option.hasPrefix("d:") {
+                isValid = !hasSeenScope && (Int(option.dropFirst(2)) ?? 0) >= 1
+                if isValid { hasSeenScope = true }
+            } else {
+                isValid = false
+            }
             add(s, i, isValid ? .keyword : .error)
         }
     }
@@ -107,6 +130,12 @@ private struct Highlighter {
     mutating func replace(_ start: Int, _ end: Int, splitsOnSlash: Bool = true, wildcardField: Int = 2) {
         var i = start, field = 0
         while i < end {
+            let role: ReplaceField
+            if splitsOnSlash {
+                role = field <= 1 ? .path : (field == 2 ? .target : .replacement)
+            } else {
+                role = wildcardField == 0 ? .target : .replacement
+            }
             switch chars[i] {
             case "/" where splitsOnSlash:
                 add(i, i + 1, .separator)
@@ -119,38 +148,72 @@ private struct Highlighter {
                 if i + 1 < end, "/$*\\".contains(chars[i + 1]) { add(i, i + 2, .escape) }
                 i += 2
             case "$":
-                i = variable(i, end)
+                i = variable(i, end, field: role)
             default:
                 i += 1
             }
         }
     }
 
-    /// `$(命令)`、`$FILENAME`、`$SUFFIX`、`$DATETIME(格式)`、`$REGX(正则)`，返回其后的位置
-    mutating func variable(_ start: Int, _ end: Int) -> Int {
+    /// `$(命令)`、`$FILENAME`、`$SUFFIX`、`$DATETIME(格式)`、`$REGX(正则)`，返回其后的位置；按字段角色与正则语法标出解析会拒绝的片段
+    mutating func variable(_ start: Int, _ end: Int, field: ReplaceField) -> Int {
         var i = start + 1
         if i < end, chars[i] == "(" {
             let close = groupEnd(i, end)
+            let after = min(close + 1, end)
+            guard field == .path else {
+                add(start, after, .error)
+                return after
+            }
             add(start, i + 1, .variable)
             command(i + 1, close)
-            add(close, min(close + 1, end), .variable)
-            return min(close + 1, end)
+            add(close, after, .variable)
+            return after
         }
-        while i < end, chars[i].isASCII, chars[i].isLetter || chars[i] == "_" { i += 1 }
+        while i < end, chars[i].isASCII, chars[i].isLetter { i += 1 }
         let name = String(chars[start + 1..<i])
         let known = ["FILENAME", "SUFFIX", "DATETIME", "REGX"]
-        if known.contains(name) || (i == end && known.contains { $0.hasPrefix(name) }) {
-            add(start, i, .variable)
-        } else {
-            add(start, max(i, start + 1), .error)
+        guard known.contains(name) else {
+            if i == end, known.contains(where: { $0.hasPrefix(name) }) {
+                add(start, i, .variable)
+            } else {
+                add(start, max(i, start + 1), .error)
+            }
+            return i
         }
-        guard name == "DATETIME" || name == "REGX", i < end, chars[i] == "(" else { return i }
-        let close = groupEnd(i, end)
-        add(i, i + 1, .variable)
-        let isDate = name == "DATETIME"
-        group(i, close) { isDate && "ymdYMD".contains($0) ? .keyword : .argument }
-        add(close, min(close + 1, end), .variable)
-        return min(close + 1, end)
+        switch name {
+        case "FILENAME", "SUFFIX":
+            add(start, i, field == .path ? .error : .variable)
+            return i
+        case "REGX":
+            if i < end, chars[i] == "(" {
+                let close = groupEnd(i, end)
+                let after = min(close + 1, end)
+                let pattern = String(chars[(i + 1)..<close])
+                let regexValid = close == end || (try? NSRegularExpression(pattern: pattern)) != nil
+                guard field == .target, regexValid else {
+                    add(start, after, .error)
+                    return after
+                }
+                add(start, i, .variable)
+                add(i, i + 1, .variable)
+                group(i, close) { _ in .argument }
+                add(close, after, .variable)
+                return after
+            }
+            // 变量名后直接结束是「还没输完」，不算错误；后面还有字符则解析会报 $REGX 需写成 $REGX(…)
+            add(start, i, i == end ? .variable : .error)
+            return i
+        default:
+            add(start, i, .variable)
+            guard i < end, chars[i] == "(" else { return i }
+            let close = groupEnd(i, end)
+            let after = min(close + 1, end)
+            add(i, i + 1, .variable)
+            group(i, close) { "ymdYMD".contains($0) ? .keyword : .argument }
+            add(close, after, .variable)
+            return after
+        }
     }
 
     /// 括号内的内容（`open` 为左括号位置，不含）：`\x` 为转义，其余按 `kind` 着色

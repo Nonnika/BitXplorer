@@ -158,6 +158,11 @@ struct FileSearch: Hashable, Sendable {
             }
         }
     }
+
+    /// 隐藏项判定：BSD UF_HIDDEN 或 Finder kIsInvisible；BFS 与 POSIX 兜底共用，Spotlight 路径也用它检查 UF_HIDDEN
+    static func isHidden(bsdFlags: UInt32, finderFlags: UInt16) -> Bool {
+        (bsdFlags & UInt32(UF_HIDDEN)) != 0 || (finderFlags & 0x4000) != 0
+    }
 }
 
 // MARK: - 搜索引擎
@@ -234,9 +239,9 @@ private extension FileSearch {
             }
         }
 
-        /// 文件名匹配；纯 ASCII 模式走字节比对，其他交给 `FileSearch.matches`
+        /// 文件名匹配；纯 ASCII 模式且文件名也是纯 ASCII 时走字节比对，其余交给 `FileSearch.matches` 保持 Unicode 折叠一致
         func matches(name: String) -> Bool {
-            if let asciiParts {
+            if let asciiParts, name.utf8.allSatisfy({ $0 < 0x80 }) {
                 var mutable = name
                 return mutable.withUTF8 { buf in
                     Self.matchesASCII(buf, parts: asciiParts)
@@ -245,9 +250,9 @@ private extension FileSearch {
             return search.matches(name: name, compiled: compiledRegex)
         }
 
-        /// `getattrlistbulk` 直接给出的 UTF-8 字节，省掉先构造 String
+        /// `getattrlistbulk` 直接给出的 UTF-8 字节；纯 ASCII 文件名省掉构造 String，含非 ASCII 字节时走 Foundation 匹配
         func matchesUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
-            if let asciiParts {
+            if let asciiParts, bytes.allSatisfy({ $0 < 0x80 }) {
                 return Self.matchesASCII(bytes, parts: asciiParts)
             }
             let name = String(decoding: bytes, as: UTF8.self)
@@ -351,6 +356,16 @@ private extension FileSearch {
         return isPackageExtension(String(name[extStart...]))
     }
 
+    /// 读取 FinderInfo 前 32 字节里的 Finder flags（偏移 8-9，大端）；无该 xattr 时视为 0
+    static func finderFlags(atPath path: String) -> UInt16 {
+        var info = [UInt8](repeating: 0, count: 32)
+        let size = info.withUnsafeMutableBytes { buf in
+            getxattr(path, "com.apple.FinderInfo", buf.baseAddress, buf.count, 0, 0)
+        }
+        guard size >= 10 else { return 0 }
+        return (UInt16(info[8]) << 8) | UInt16(info[9])
+    }
+
     /// 先试 Spotlight，拿不到结果（未索引等）再退回 BFS
     func runSearch(in base: URL, limit: Int, cancel: CancelState, onBatch: @Sendable ([URL]) -> Void) {
         let matcher = Matcher(search: self)
@@ -448,6 +463,10 @@ private extension FileSearch {
         }
 
         cancel.setActiveQuery(query)
+        if cancel.isCancelled {
+            cancel.setActiveQuery(nil)
+            return []
+        }
         let ok = MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue))
         cancel.setActiveQuery(nil)
         if cancel.isCancelled { return [] }
@@ -455,22 +474,20 @@ private extension FileSearch {
 
         MDQueryDisableUpdates(query)
         let rawCount = MDQueryGetResultCount(query)
+        // 结果达到 MDQuery 上限即是截断子集，不能当完整结果返回，交给 BFS 重查
+        if let cap, rawCount >= cap { return nil }
         let childPrefix = basePath == "/" ? "/" : basePath + "/"
 
-        var candidates: [(depth: Int, path: String, url: URL)] = []
-        candidates.reserveCapacity(min(rawCount, limit == .max ? 256 : limit))
-
         var st = stat()
-        for i in 0..<rawCount {
-            if cancel.isCancelled { return [] }
-            guard let ptr = MDQueryGetResultAtIndex(query, i) else { continue }
+        func match(at index: Int) -> (depth: Int, path: String, url: URL)? {
+            guard let ptr = MDQueryGetResultAtIndex(query, index) else { return nil }
             let item = Unmanaged<MDItem>.fromOpaque(ptr).takeUnretainedValue()
             guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String,
-                  path.hasPrefix(childPrefix) else { continue }
+                  path.hasPrefix(childPrefix) else { return nil }
             let rel = path.dropFirst(childPrefix.count)
-            guard !rel.isEmpty else { continue }
+            guard !rel.isEmpty else { return nil }
             let components = rel.split(separator: "/", omittingEmptySubsequences: false)
-            guard !components.isEmpty else { continue }
+            guard !components.isEmpty else { return nil }
 
             // 跳过路径任意一层是隐藏项，或上层属于包（如 .app）内部的内容
             var shouldSkip = false
@@ -485,22 +502,35 @@ private extension FileSearch {
                     break
                 }
             }
-            if shouldSkip { continue }
+            if shouldSkip { return nil }
 
             let lastName = String(components[components.count - 1])
-            guard matcher.matches(name: lastName) else { continue }
-            guard lstat(path, &st) == 0 else { continue }
-            if (st.st_flags & UInt32(UF_HIDDEN)) != 0 { continue }
+            guard matcher.matches(name: lastName) else { return nil }
+            guard lstat(path, &st) == 0 else { return nil }
+            if Self.isHidden(bsdFlags: st.st_flags, finderFlags: 0) { return nil }
 
             let isFolder = (st.st_mode & S_IFMT) == S_IFDIR
-            guard kind == .any || (kind == .folder) == isFolder else { continue }
-            candidates.append((components.count, path, URL(fileURLWithPath: path, isDirectory: isFolder)))
+            guard kind == .any || (kind == .folder) == isFolder else { return nil }
+            return (components.count, path, URL(fileURLWithPath: path, isDirectory: isFolder))
         }
 
-        if let cap, rawCount >= cap, candidates.count < limit {
-            return nil
+        // 需要全量结果（命令扩展）时按原顺序直接收集，避免候选 tuple 与全量排序
+        if limit == .max {
+            var urls: [URL] = []
+            urls.reserveCapacity(min(rawCount, 1024))
+            for i in 0..<rawCount {
+                if cancel.isCancelled { return [] }
+                if let match = match(at: i) { urls.append(match.url) }
+            }
+            return urls
         }
 
+        var candidates: [(depth: Int, path: String, url: URL)] = []
+        candidates.reserveCapacity(min(rawCount, limit))
+        for i in 0..<rawCount {
+            if cancel.isCancelled { return [] }
+            if let candidate = match(at: i) { candidates.append(candidate) }
+        }
         candidates.sort {
             if $0.depth != $1.depth { return $0.depth < $1.depth }
             return $0.path < $1.path
@@ -733,8 +763,7 @@ private extension FileSearch {
                 guard let namePtr = nameStart, nameLen > 0 else { continue }
                 // 跳过点文件、UF_HIDDEN 与 Finder kIsInvisible (0x4000)
                 if namePtr[0] == 0x2E { continue }
-                if (bsdFlags & UInt32(UF_HIDDEN)) != 0 { continue }
-                if (finderFlags & 0x4000) != 0 { continue }
+                if Self.isHidden(bsdFlags: bsdFlags, finderFlags: finderFlags) { continue }
 
                 let nameBuf = UnsafeBufferPointer(start: namePtr, count: nameLen)
                 let shouldMatch = (kind == .any || (kind == .folder) == isFolder) && matcher.matchesUTF8(nameBuf)
@@ -780,19 +809,10 @@ private extension FileSearch {
                     let name = String(decoding: nameBuf, as: UTF8.self)
                     let childPath = childPrefix + name
 
-                    var isFolder = false
-                    var bsdFlags: UInt32 = 0
-                    let dType = Int32(entry.pointee.d_type)
-                    if dType == DT_DIR {
-                        isFolder = true
-                    } else if dType == DT_UNKNOWN {
-                        guard lstat(childPath, &st) == 0 else { return true }
-                        bsdFlags = st.st_flags
-                        isFolder = (st.st_mode & S_IFMT) == S_IFDIR
-                    } else if dType == DT_REG || dType == DT_LNK {
-                        isFolder = false
-                    }
-                    if (bsdFlags & UInt32(UF_HIDDEN)) != 0 { return true }
+                    guard lstat(childPath, &st) == 0 else { return true }
+                    let finderFlags = Self.finderFlags(atPath: childPath)
+                    if Self.isHidden(bsdFlags: st.st_flags, finderFlags: finderFlags) { return true }
+                    let isFolder = (st.st_mode & S_IFMT) == S_IFDIR
 
                     let shouldMatch = (kind == .any || (kind == .folder) == isFolder) && matcher.matchesUTF8(nameBuf)
                     let shouldDescend = isFolder && canDescend && !isPackageName(nameBuf)
